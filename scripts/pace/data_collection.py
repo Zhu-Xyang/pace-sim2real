@@ -42,6 +42,7 @@ parser.add_argument("--trajectory_profile", choices=("scaled_legacy", "clearance
 parser.add_argument("--scale_factor", type=float, default=None,
                     help="仅 scaled_legacy 使用：本组原 scale 的乘数 (0,1]；legs/all 默认 0.8，上身组默认 1。")
 parser.add_argument("--clearance_margin", type=float, default=0.02, help="腿间和离地最小保守间隙 [m]。")
+parser.add_argument("--replay_params", type=Path, help="配合 replay_recording，加载完整拟合参数向量；delay 按 fit 的 round 规则执行。")
 parser.add_argument("--replay_recording", type=Path, help="完整导出PT：逐点回放目标、记录PD和初始实测状态，不加载拟合参数。")
 parser.add_argument("--trajectory_plan", type=Path, default=None, help="读取之前保存的 trajectory.json 中的中心和幅值，仍须通过检查。")
 parser.add_argument("--leg_sweep", choices=("all", "hips", "knee_ankle", "hip_pitch", "hip_roll", "hip_yaw", "knee_pitch", "ankle_pitch", "ankle_roll"), default="all",
@@ -128,6 +129,8 @@ def main():
     if args_cli.leg_sweep != "all" and (args_cli.group != "legs" or
             args_cli.trajectory_profile != "legacy" or args_cli.trajectory_plan or args_cli.scale_factor is not None):
         raise ValueError("leg_sweep requires --group legs --trajectory_profile legacy, without trajectory_plan/scale_factor")
+    if args_cli.replay_params and not args_cli.replay_recording:
+        raise ValueError("replay_params requires replay_recording")
     replay = None
     if args_cli.replay_recording:
         if args_cli.wrist_diagnostic or args_cli.trajectory_plan or args_cli.hip_hold_kp or args_cli.hip_hold_kd:
@@ -148,6 +151,44 @@ def main():
             setattr(env_cfg.scene.robot.actuators["joints"], attr,
                     {n: float(rec[key][i]) for i,n in enumerate(replay["joint_names"])})
         print(f"[replay] recorded targets, PD and initial state from {args_cli.replay_recording}")
+    # Single-joint previews: deployment hold gains; preserve the excited pair PD.
+    # Recorded replay must retain its own gains. Explicit hip CLI overrides below win.
+    if args_cli.leg_sweep in ("knee_pitch", "hip_yaw") and not args_cli.replay_recording:
+        import re
+        # hip_yaw snapshot: SDK assets/config/robot_s/pd_stand/robot.yaml,
+        # 2026-11-17; normal stand gains without extra hip/torso multipliers.
+        hold_file = ("knee_pd_stand_gains.json" if args_cli.leg_sweep == "knee_pitch"
+                     else "hip_yaw_pd_stand_gains.json")
+        nominal = json.loads((Path(__file__).with_name(hold_file)).read_text())
+        actuator = env_cfg.scene.robot.actuators["joints"]
+        for attr, column in (("stiffness", 3), ("damping", 4)):
+            original = getattr(actuator, attr)
+            values = {}
+            for name in env_cfg.sim2real.joint_order:
+                kind = name[4:-2] if name.endswith(("_L", "_R")) else name[4:]
+                # Hanging yaw preview: only pitch/roll holds use stand gains.
+                # Keep knee/ankle/arm gains from the original simulation config.
+                keep_original = (kind == args_cli.leg_sweep.upper() or
+                                 (args_cli.leg_sweep == "knee_pitch" and
+                                  kind in ("ANKLE_PITCH", "ANKLE_ROLL")) or
+                                 (args_cli.leg_sweep == "hip_yaw" and
+                                  kind not in ("HIP_PITCH", "HIP_ROLL")))
+                if keep_original:
+                    matches = ([v for pattern, v in original.items() if re.fullmatch(pattern, name)]
+                               if isinstance(original, dict) else [original])
+                    if len(matches) != 1:
+                        raise ValueError(f"Ambiguous sweep gain: {attr} {name}")
+                    values[name] = matches[0]
+                    # Knee holder preview: lower ankle PD than stand (800/2,
+                    # 100/2), without changing other experiments' ankle gains.
+                    if args_cli.leg_sweep == "knee_pitch" and kind in ("ANKLE_PITCH", "ANKLE_ROLL"):
+                        ankle_pd = {"ANKLE_PITCH": (90.0, 1.0), "ANKLE_ROLL": (17.16, 0.5)}
+                        values[name] = ankle_pd[kind][0 if attr == "stiffness" else 1]
+                else:
+                    values[name] = float(nominal[name]["kp" if attr == "stiffness" else "kd"])
+            setattr(actuator, attr, values)
+        scope = "hip_pitch/hip_roll only" if args_cli.leg_sweep == "hip_yaw" else "non-knee/non-ankle joints"
+        print(f"[hold] {hold_file}; stand gains applied to {scope}; sweep PD retained")
     wrist_diagnostic = None
     if args_cli.wrist_diagnostic:
         if args_cli.trajectory_profile == "clearance":
@@ -297,6 +338,17 @@ def main():
     bias = torch.full((1, len(joint_order)), GT_BIAS, device=env.unwrapped.device)
 
     time_lag = torch.tensor([args_cli.delay_steps], dtype=torch.int, device=env.unwrapped.device)
+    if args_cli.replay_params:
+        fitted = torch.load(args_cli.replay_params, map_location=env.unwrapped.device, weights_only=True).flatten()
+        n = len(joint_order)
+        if fitted.numel() != 4*n+1 or not torch.isfinite(fitted).all():
+            raise ValueError("Invalid full fitted parameter vector")
+        if torch.any(fitted[:3*n] < 0):
+            raise ValueError("Negative fitted inertia/friction")
+        armature, damping, friction, bias = [fitted[b*n:(b+1)*n].reshape(1,n) for b in range(4)]
+        args_cli.delay_steps = int(fitted[-1].round().item())
+        time_lag = fitted[-1:].round().to(torch.int)
+        print(f"[replay] fitted dynamics/bias; delay={float(fitted[-1]):.6f} -> {args_cli.delay_steps} steps")
     _, selected = select_groups(args_cli.group, joint_order)
     wrist_indices = [i for i, name in enumerate(joint_order) if "WRIST" in name] if wrist_diagnostic else []
     selected = [i for i in selected if i not in wrist_indices]
@@ -308,7 +360,7 @@ def main():
         print(f"[leg_sweep] {args_cli.leg_sweep}; excited={[joint_order[i] for i in selected]}")
     gt_vector = torch.cat([x.flatten() for x in (armature, damping, friction, bias, time_lag)])
     bounds = env_cfg.sim2real.bounds_params.to(gt_vector.device)
-    if torch.any(gt_vector < bounds[:, 0]) or torch.any(gt_vector > bounds[:, 1]):
+    if not args_cli.replay_params and (torch.any(gt_vector < bounds[:, 0]) or torch.any(gt_vector > bounds[:, 1])):
         raise ValueError("Injected truth is outside the fitting bounds")
     if not 0 <= args_cli.delay_steps <= min(a.max_delay for a in env_cfg.scene.robot.actuators.values()):
         raise ValueError("delay_steps outside actuator capacity")
@@ -421,6 +473,8 @@ def main():
         expected = torch.arange(len(t), dtype=torch.float64) * env_cfg.sim.dt * env_cfg.decimation
         if not torch.allclose(replay["time"].double(), expected, atol=2e-6, rtol=0):
             raise ValueError("Replay timestamps are not the expected uniform grid")
+        f0 = float(replay["experiment"].get("f0", f0))
+        f1_per_joint = replay["experiment"]["f1_per_joint"].to(commands.device)
         commands = replay["des_dof_pos"].to(commands.device)
         center = replay["experiment"]["center_rad"].clone()
         amplitude = replay["experiment"]["signed_amplitude_rad"].clone()
@@ -470,6 +524,9 @@ def main():
 
     if replay is not None:
         metadata["replay_recording"] = str(args_cli.replay_recording.resolve())
+    if args_cli.replay_params:
+        metadata["replay_params"] = str(args_cli.replay_params.resolve())
+        metadata["fitted_delay_raw_steps"] = float(fitted[-1])
     initial_q = commands[0] if replay is None else replay["dof_pos"][0].to(commands.device)
     articulation.write_joint_position_to_sim(initial_q.unsqueeze(0) + bias, joint_ids=joint_ids)
     articulation.write_joint_velocity_to_sim(torch.zeros_like(bias) if replay is None else replay["dof_vel"][0].to(bias.device).unsqueeze(0), joint_ids=joint_ids)

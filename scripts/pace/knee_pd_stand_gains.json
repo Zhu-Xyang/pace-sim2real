@@ -1,0 +1,110 @@
+{
+  "J00_HIP_PITCH_L": {
+    "kp": 1188.0,
+    "kd": 27.5
+  },
+  "J01_HIP_ROLL_L": {
+    "kp": 480,
+    "kd": 25
+  },
+  "J02_HIP_YAW_L": {
+    "kp": 880,
+    "kd": 25
+  },
+  "J03_KNEE_PITCH_L": {
+    "kp": 240.0,
+    "kd": 16.9833
+  },
+  "J04_ANKLE_PITCH_L": {
+    "kp": 800,
+    "kd": 2
+  },
+  "J05_ANKLE_ROLL_L": {
+    "kp": 100,
+    "kd": 2
+  },
+  "J06_HIP_PITCH_R": {
+    "kp": 1188.0,
+    "kd": 27.5
+  },
+  "J07_HIP_ROLL_R": {
+    "kp": 480,
+    "kd": 25
+  },
+  "J08_HIP_YAW_R": {
+    "kp": 880,
+    "kd": 25
+  },
+  "J09_KNEE_PITCH_R": {
+    "kp": 240.0,
+    "kd": 16.9833
+  },
+  "J10_ANKLE_PITCH_R": {
+    "kp": 800,
+    "kd": 2
+  },
+  "J11_ANKLE_ROLL_R": {
+    "kp": 100,
+    "kd": 2
+  },
+  "J13_SHOULDER_PITCH_L": {
+    "kp": 120,
+    "kd": 1.8
+  },
+  "J14_SHOULDER_ROLL_L": {
+    "kp": 120,
+    "kd": 1.5
+  },
+  "J15_SHOULDER_YAW_L": {
+    "kp": 120,
+    "kd": 1.5
+  },
+  "J16_ELBOW_PITCH_L": {
+    "kp": 120,
+    "kd": 1.8
+  },
+  "J17_ELBOW_YAW_L": {
+    "kp": 120,
+    "kd": 1.2
+  },
+  "J27_SHOULDER_PITCH_R": {
+    "kp": 120,
+    "kd": 1.8
+  },
+  "J28_SHOULDER_ROLL_R": {
+    "kp": 120,
+    "kd": 1.5
+  },
+  "J29_SHOULDER_YAW_R": {
+    "kp": 120,
+    "kd": 1.5
+  },
+  "J30_ELBOW_PITCH_R": {
+    "kp": 120,
+    "kd": 1.8
+  },
+  "J31_ELBOW_YAW_R": {
+    "kp": 120,
+    "kd": 1.2
+  },
+  "J12_TORSO_YAW": {
+    "kp": 220.0,
+    "kd": 1.1
+  },
+  "J18_WRIST_PITCH_L": {
+    "kp": 100,
+    "kd": 7
+  },
+  "J19_WRIST_ROLL_L": {
+    "kp": 100,
+    "kd": 7
+  },
+  "J32_WRIST_PITCH_R": {
+    "kp": 100,
+    "kd": 7
+  },
+  "J33_WRIST_ROLL_R": {
+    "kp": 100,
+    "kd": 7
+  }
+}

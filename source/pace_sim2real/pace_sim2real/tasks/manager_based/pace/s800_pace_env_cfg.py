@@ -84,10 +84,10 @@ S800_ACTUATOR_CFG = PaceDCMotorCfg(
     #    这 5 个的 kp 下调到 PM=30°（其余 9 类保留 kpkd 原值）。
     #    注：这两条约束同向 —— 降 kp 同时把极点拉回 chirp 带内。
     # 2026-11-09: SHOULDER_YAW 恢复 kpkd_params.py 的 90/0.4，待新实验验证。
-    # ELBOW_YAW 按用户指定改为 20/0.3，待验证；旧回路延迟实验曾记录起振。
+    # ELBOW_YAW 2026-11-15 按用户指定改为 20/0.5，增加阻尼待验证。
     # 以下肩 yaw 的 kd 使用部署参考值，不使用下文历史阻尼比推导值。
     stiffness={
-        ".*HIP_PITCH.*": 240.0, ".*HIP_ROLL.*": 200.0, ".*HIP_YAW.*": 35.11,
+        ".*HIP_PITCH.*": 240.0, ".*HIP_ROLL.*": 200.0, ".*HIP_YAW.*": 25.0,
         ".*KNEE_PITCH.*": 240.0, ".*ANKLE_PITCH.*": 90.0, ".*ANKLE_ROLL.*": 17.16,
         ".*SHOULDER_PITCH.*": 90.0, ".*SHOULDER_ROLL.*": 90.0, ".*SHOULDER_YAW.*": 90.0,
         ".*ELBOW_PITCH.*": 90.0, ".*ELBOW_YAW.*": 20.0,
@@ -121,10 +121,10 @@ S800_ACTUATOR_CFG = PaceDCMotorCfg(
     #      若以后一定要消掉：改 `--grouped-sweep` 给踝/腕单独设更低的扫频上限
     #      （误差 ∝ ω²，把踝压到 2 Hz 能把误差降 4 倍），代价是它们的极点出带。
     damping={
-        ".*HIP_PITCH.*": 22.8458, ".*HIP_ROLL.*": 22.565, ".*HIP_YAW.*": 0.3885,
-        ".*KNEE_PITCH.*": 16.9833, ".*ANKLE_PITCH.*": 5.0268, ".*ANKLE_ROLL.*": 0.175,
+        ".*HIP_PITCH.*": 22.8458, ".*HIP_ROLL.*": 22.565, ".*HIP_YAW.*": 1.0,
+        ".*KNEE_PITCH.*": 16.9833, ".*ANKLE_PITCH.*": 5.0268, ".*ANKLE_ROLL.*": 0.5,
         ".*SHOULDER_PITCH.*": 4.3986, ".*SHOULDER_ROLL.*": 5.943, ".*SHOULDER_YAW.*": 0.4,
-        ".*ELBOW_PITCH.*": 4.3986, ".*ELBOW_YAW.*": 0.3,
+        ".*ELBOW_PITCH.*": 4.3986, ".*ELBOW_YAW.*": 0.5,
     },
 
     encoder_bias={".*": 0.0},  # encoder bias in radians

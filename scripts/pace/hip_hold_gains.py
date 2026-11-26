@@ -8,6 +8,12 @@ def apply_hip_hold_gains(actuator, joint_names, mode, kp=None, kd=None):
         return
     if mode != 'knee_pitch':
         raise ValueError('Hip hold gain overrides require --leg_sweep knee_pitch')
+    # The full articulation can include wrists owned by a separate actuator.
+    patterns = actuator.joint_names_expr
+    if isinstance(patterns, str):
+        patterns = [patterns]
+    joint_names = [name for name in joint_names
+                   if any(re.fullmatch(pattern, name) for pattern in patterns)]
     updates = {}
     for attr, values in (('stiffness', kp), ('damping', kd)):
         if values is None:

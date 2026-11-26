@@ -10,21 +10,21 @@ def nominal_motion(joint_names, *, hold_arms_outward=False):
     # Explicit centers preserve the former bias*direction*scale pose. Changing an
     # amplitude below no longer moves the center. Encoder bias is a separate value.
     #
-    # Arm baseline accepted on 2026-11-05: historical shoulder amplitudes x0.8,
-    # full historical elbow amplitudes, wrists held at zero (no excitation).
-    # Verified recording: chirp_arms_wrist26_shoulder80_kp40_kd7.pt;
+    # Arm baseline updated on 2026-11-15: all shoulder/elbow amplitudes
+    # are 75% of the original October simulation; wrists are not excited.
+    # Previous baseline recording: chirp_arms_wrist26_shoulder80_kp40_kd7.pt;
     # despite its filename, recorded wrist gains are Kp=20, Kd=1.
     # Leg fixture trajectory below is retained. To reproduce the full recording
     # (including its historical leg hold pose), use the shoulder80 trajectory plan.
     # hold_arms_outward remains the separate arm hold pose for leg experiments.
     centers = {"HIP_PITCH": -.55, "HIP_ROLL": .16, "HIP_YAW": 0., "KNEE_PITCH": .10,
                "ANKLE_PITCH": .10, "ANKLE_ROLL": 0.,
-               "SHOULDER_PITCH": 0., "SHOULDER_ROLL": .3156, "SHOULDER_YAW": 0.,
+               "SHOULDER_PITCH": 0., "SHOULDER_ROLL": .4156, "SHOULDER_YAW": 0.,
                "ELBOW_PITCH": -.3012, "ELBOW_YAW": 0., "WRIST_PITCH": 0., "WRIST_ROLL": 0.}
     amplitudes = {"HIP_PITCH": -.15, "HIP_ROLL": .10, "HIP_YAW": .02, "KNEE_PITCH": .04,
                   "ANKLE_PITCH": .04, "ANKLE_ROLL": .02,
-                  "SHOULDER_PITCH": .28, "SHOULDER_ROLL": .24, "SHOULDER_YAW": .20,
-                  "ELBOW_PITCH": .30, "ELBOW_YAW": .15, "WRIST_PITCH": 0., "WRIST_ROLL": 0.}
+                  "SHOULDER_PITCH": .2625, "SHOULDER_ROLL": .225, "SHOULDER_YAW": .1875,
+                  "ELBOW_PITCH": .225, "ELBOW_YAW": .1125, "WRIST_PITCH": 0., "WRIST_ROLL": 0.}
     if hold_arms_outward:
         centers.update(SHOULDER_ROLL=.80, ELBOW_PITCH=-.30, WRIST_ROLL=0.)
     mirrored = {"HIP_ROLL", "HIP_YAW", "ANKLE_ROLL", "SHOULDER_ROLL", "SHOULDER_YAW", "ELBOW_YAW", "WRIST_ROLL"}
@@ -89,34 +89,33 @@ def split_leg_motion(joint_names, mode, hip_pitch_hold=-0.8):
             # Original unscaled October amplitude: 0.5 rad, centered at zero.
             # Fold knees to lift feet; PD hold is not a mechanical lock.
             # This pose and the actual response still need fixture collision review.
-            centers.update(HIP_PITCH=0., HIP_ROLL=.16, HIP_YAW=0.,
-                           KNEE_PITCH=1.60, ANKLE_PITCH=0., ANKLE_ROLL=0.)
+            centers.update(HIP_PITCH=0., HIP_ROLL=.30, HIP_YAW=0.,
+                           KNEE_PITCH=2.10, ANKLE_PITCH=0., ANKLE_ROLL=0.)
             amplitudes["HIP_PITCH"] = .50
         elif pair_mode == "hip_roll":
-            # Offset legs outward and forward for fixture clearance; retain the
-            # original 0.30 rad oscillation around the new roll center.
-            # Left roll target spans [0.10, 0.70]; right is mirrored.
-            # Candidate pose: actual clearance must still be checked in simulation.
-            centers.update(HIP_PITCH=-.45, HIP_ROLL=.40, HIP_YAW=0.,
-                           KNEE_PITCH=0., ANKLE_PITCH=0., ANKLE_ROLL=-.009135)
-            amplitudes["HIP_ROLL"] = .30
+            # Natural hanging legs; outward center with 90% historical amplitude.
+            # Left range [0.10, 0.64], right mirrored; target clearance only.
+            centers.update(HIP_PITCH=0., HIP_ROLL=.37, HIP_YAW=0.,
+                           KNEE_PITCH=0., ANKLE_PITCH=0., ANKLE_ROLL=0.)
+            amplitudes["HIP_ROLL"] = .27
         elif pair_mode == "hip_yaw":
-            # Reduced yaw amplitude after real velocity-limit abort; forward/outward
-            # hip holds. Check actual fixture clearance.
-            centers.update(HIP_PITCH=-.30, HIP_ROLL=.40, HIP_YAW=0.,
-                           KNEE_PITCH=0., ANKLE_PITCH=0., ANKLE_ROLL=-.009135)
-            amplitudes["HIP_YAW"] = .35
+            # Hanging preview: straight legs, slight outward hold (0.15 rad/side).
+            # Original October yaw amplitude: +/-0.70 rad, no scale reduction.
+            # Outward targets alone do not guarantee clearance under PD tracking.
+            centers.update(HIP_PITCH=0., HIP_ROLL=.15, HIP_YAW=0.,
+                           KNEE_PITCH=0., ANKLE_PITCH=0., ANKLE_ROLL=0.)
+            amplitudes["HIP_YAW"] = .70
         elif pair_mode == "knee_pitch":
-            # Original unscaled knee center/amplitude: [0.023, 1.023] rad.
-            # Lift thigh forward and outward; ankles hold neutral targets.
-            # Candidate clearance pose, not a validated entry trajectory.
-            centers.update(HIP_PITCH=hip_pitch_hold, HIP_ROLL=.40, HIP_YAW=0.,
-                           KNEE_PITCH=.523, ANKLE_PITCH=0., ANKLE_ROLL=0.)
-            amplitudes["KNEE_PITCH"] = .50
+            # Holder candidate: retain knee flexion throughout [1.50, 2.35] rad.
+            # Match the dedicated PD-stand entry pose; clearance needs preview.
+            centers.update(HIP_PITCH=0., HIP_ROLL=.20, HIP_YAW=0.,
+                           KNEE_PITCH=1.925, ANKLE_PITCH=0., ANKLE_ROLL=0.)
+            amplitudes["KNEE_PITCH"] = .425
         elif pair_mode in ("ankle_pitch", "ankle_roll"):
-            # Straight-knee ankle preview with forward/outward thigh holds.
-            # Restore original unscaled October ankle amplitudes and centers.
-            centers.update(HIP_PITCH=hip_pitch_hold, HIP_ROLL=.40, HIP_YAW=0.,
+            # Shared hanging ankle pose: straight legs, slight outward hip hold.
+            # Preserve original October ankle centers/amplitudes; hip_pitch_hold
+            # is unused for these single-pair profiles.
+            centers.update(HIP_PITCH=0., HIP_ROLL=.15, HIP_YAW=0.,
                            KNEE_PITCH=0., ANKLE_PITCH=0., ANKLE_ROLL=-.009135)
             amplitudes.update(ANKLE_PITCH=.272, ANKLE_ROLL=.105)
         amplitudes = {kind: value if kind in excited else 0.
