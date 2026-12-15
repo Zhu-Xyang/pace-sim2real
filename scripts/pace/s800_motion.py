@@ -41,7 +41,7 @@ def nominal_motion(joint_names, *, hold_arms_outward=False):
     return torch.tensor(center), torch.tensor(amplitude)
 
 
-def split_leg_motion(joint_names, mode, hip_pitch_hold=-0.8):
+def split_leg_motion(joint_names, mode, hip_pitch_hold=-0.8, *, reversed_holder=False, knee_yaw_out=False):
     """Two separate recordings; distal amplitudes match the October scale x0.8 data.
 
     Hip lift is a static initial/hold pose, not an automatically validated entry path.
@@ -120,6 +120,30 @@ def split_leg_motion(joint_names, mode, hip_pitch_hold=-0.8):
             amplitudes.update(ANKLE_PITCH=.272, ANKLE_ROLL=.105)
         amplitudes = {kind: value if kind in excited else 0.
                       for kind, value in amplitudes.items()}
+
+    if reversed_holder:
+        if mode not in ("hip_pitch", "knee_pitch"):
+            raise ValueError("reversed_holder requires hip_pitch or knee_pitch")
+        # Upright robot turned 180 degrees relative to the stationary holder.
+        # Candidate clearance pose, not a hardware-validated entry trajectory.
+        centers.update(HIP_PITCH=0., HIP_ROLL=.20, HIP_YAW=0.,
+                       KNEE_PITCH=.75, ANKLE_PITCH=0., ANKLE_ROLL=0.)
+        amplitudes = {kind: 0. for kind in amplitudes}
+        amplitudes[mode.upper()] = .50  # knee range [0.25, 1.25] rad
+        if mode == "knee_pitch":
+            centers["HIP_PITCH"] = .25  # backward relative to the robot, not world
+        else:
+            centers["KNEE_PITCH"] = 2.10  # deep flexion; 0.255 rad below URDF upper limit
+            centers["HIP_YAW"] = -.15  # folded-knee clearance: left -0.15 / right +0.15 rad
+
+    if knee_yaw_out:
+        if mode != "knee_pitch" or reversed_holder:
+            raise ValueError("knee_yaw_out requires knee_pitch without reversed_holder")
+        # Hanging preview: mirrored yaw holds, synchronous positive knee flexion.
+        centers.update(HIP_PITCH=0., HIP_ROLL=.15, HIP_YAW=-1.42,
+                       KNEE_PITCH=.75, ANKLE_PITCH=0., ANKLE_ROLL=0.)
+        amplitudes = {kind: 0. for kind in amplitudes}
+        amplitudes["KNEE_PITCH"] = .50  # both knees [0.25, 1.25] rad
 
     mirrored = {"HIP_ROLL", "HIP_YAW", "ANKLE_ROLL", "SHOULDER_ROLL", "SHOULDER_YAW", "ELBOW_YAW", "WRIST_ROLL"}
     center, amplitude, selected = [], [], []

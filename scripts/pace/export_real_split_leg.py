@@ -15,13 +15,18 @@ import yaml
 from experiment_utils import select_leg_sweep
 
 
-def export(directory, output, *, allow_partial=False):
+def export(directory, output, *, allow_partial=False, prefix_samples=None):
     directory, output = Path(directory), Path(output)
     manifest = yaml.safe_load((directory / 'experiment.yaml').read_text())
     status = yaml.safe_load((directory / 'status.yaml').read_text())
     partial = status['result'] != 'complete'
-    if partial and (not allow_partial or not str(status['result']).startswith('aborted:')):
-        raise ValueError('Aborted data requires --allow_partial; unknown statuses are rejected')
+    interrupted = status['result'] == 'interrupted'
+    if partial and (not allow_partial or not (interrupted or str(status['result']).startswith('aborted:'))):
+        raise ValueError('Incomplete data requires --allow_partial; unknown statuses are rejected')
+    if interrupted and prefix_samples is None:
+        raise ValueError('Interrupted data requires an explicit --prefix_samples after reviewing contact')
+    if prefix_samples is not None and not allow_partial:
+        raise ValueError('Prefix export requires --allow_partial')
     if manifest['runtime_simulation'] or manifest['group'] != 'legs':
         raise ValueError('Expected real split-leg capture')
     names = manifest['joint_names']
@@ -51,6 +56,13 @@ def export(directory, output, *, allow_partial=False):
         raise ValueError('Invalid phase-2 length')
     if not np.array_equal(rows[:, header.index('sample')], np.arange(count)):
         raise ValueError('Phase-2 data must be a contiguous prefix starting at sample zero')
+    recorded_count = count
+    if prefix_samples is not None:
+        if not 2 <= prefix_samples <= count:
+            raise ValueError('Prefix length outside recorded phase-2 data')
+        rows = rows[:prefix_samples]
+        count = len(rows)
+        partial = True
     dt = float(manifest['sample_dt'])
     if dt != .005:
         raise ValueError('Expected 200 Hz recording')
@@ -78,6 +90,7 @@ def export(directory, output, *, allow_partial=False):
     if held_error.max() > manifest['fixed_joint_error_limit']:
         raise ValueError('Fixed-joint approximation exceeds recorded tolerance')
     quality = dict(partial_diagnostic=partial, samples=count, planned_samples=planned_count,
+                   recorded_samples=recorded_count, excluded_recorded_samples=recorded_count-count,
                    missing_tail_samples=planned_count-count, export_profile='real_split_leg_22dof',
                    max_phase_jitter_s=float(abs(jitter).max()),
                    max_interval_jitter_s=float(abs(interval_jitter).max()),
@@ -111,5 +124,6 @@ if __name__ == '__main__':
     parser.add_argument('recording', type=Path)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--allow_partial', action='store_true', help='Explicit diagnostic export of aborted prefix')
+    parser.add_argument('--prefix_samples', type=int, help='Keep only this many initial phase-2 samples for diagnostics')
     args = parser.parse_args()
-    export(args.recording, args.output, allow_partial=args.allow_partial)
+    export(args.recording, args.output, allow_partial=args.allow_partial, prefix_samples=args.prefix_samples)

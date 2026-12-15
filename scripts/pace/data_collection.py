@@ -17,6 +17,8 @@ from isaaclab.app import AppLauncher
 
 # add argparse arguments
 parser = argparse.ArgumentParser(description="Pace agent for Isaac Lab environments.")
+parser.add_argument("--knee_yaw_out", action="store_true", help="Hanging knee preview: hip yaw L=-1.42/R=+1.42 rad, no holder")
+parser.add_argument("--reversed_holder", action="store_true", help="Upright robot turned 180 deg relative to fixture; flexed-knee preview")
 parser.add_argument("--num_envs", type=int, default=1, help="Number of environments to simulate.")
 # parser.add_argument("--task", type=str, default="Isaac-Pace-Anymal-D-v0", help="Name of the task.")
 parser.add_argument("--task", type=str, default="Isaac-Pace-S800-v0", help="Name of the task.")
@@ -131,6 +133,15 @@ def main():
         raise ValueError("leg_sweep requires --group legs --trajectory_profile legacy, without trajectory_plan/scale_factor")
     if args_cli.replay_params and not args_cli.replay_recording:
         raise ValueError("replay_params requires replay_recording")
+    if args_cli.knee_yaw_out:
+        if (args_cli.leg_sweep != "knee_pitch" or args_cli.reversed_holder
+                or args_cli.fixture or args_cli.replay_recording):
+            raise ValueError("knee_yaw_out requires knee_pitch without holder/replay")
+    if args_cli.reversed_holder:
+        if args_cli.leg_sweep not in ("hip_pitch", "knee_pitch") or args_cli.replay_recording:
+            raise ValueError("reversed_holder requires hip_pitch/knee_pitch, without replay")
+        if not args_cli.fixture or args_cli.fixture_joint_check:
+            raise ValueError("reversed_holder requires --fixture --no-fixture_joint_check (old stand heuristic is not applicable)")
     replay = None
     if args_cli.replay_recording:
         if args_cli.wrist_diagnostic or args_cli.trajectory_plan or args_cli.hip_hold_kp or args_cli.hip_hold_kd:
@@ -189,6 +200,28 @@ def main():
             setattr(actuator, attr, values)
         scope = "hip_pitch/hip_roll only" if args_cli.leg_sweep == "hip_yaw" else "non-knee/non-ankle joints"
         print(f"[hold] {hold_file}; stand gains applied to {scope}; sweep PD retained")
+    if args_cli.reversed_holder and args_cli.leg_sweep == "knee_pitch":
+        # Retain strong pitch hold; restore lower-stiffness simulation holds
+        # for roll/yaw and the original more-damped ankle pitch setting.
+        hold_pd = {"HIP_PITCH": (1188.0, 27.5), "HIP_ROLL": (200.0, 22.565),
+                   "HIP_YAW": (25.0, 1.0), "ANKLE_PITCH": (90.0, 5.0268),
+                   "ANKLE_ROLL": (17.16, 0.5)}
+        actuator = env_cfg.scene.robot.actuators["joints"]
+        for name in env_cfg.sim2real.joint_order:
+            kind = name[4:-2] if name.endswith(("_L", "_R")) else name[4:]
+            if kind in hold_pd:
+                actuator.stiffness[name], actuator.damping[name] = hold_pd[kind]
+        print(f"[reversed_holder] knee hold PD (kp,kd): {hold_pd}", flush=True)
+    if args_cli.knee_yaw_out:
+        # Hanging knee preview: reduce hip stiffness only; retain stand Kd.
+        # Explicit --hip_hold_kp/--hip_hold_kd overrides below still take precedence.
+        hip_kp = {"HIP_PITCH": 240.0, "HIP_ROLL": 200.0, "HIP_YAW": 113.0}
+        actuator = env_cfg.scene.robot.actuators["joints"]
+        for name in env_cfg.sim2real.joint_order:
+            kind = name[4:-2] if name.endswith(("_L", "_R")) else name[4:]
+            if kind in hip_kp:
+                actuator.stiffness[name] = hip_kp[kind]
+        print(f"[knee_yaw_out] hip hold Kp={hip_kp}; stand Kd retained", flush=True)
     wrist_diagnostic = None
     if args_cli.wrist_diagnostic:
         if args_cli.trajectory_profile == "clearance":
@@ -235,6 +268,11 @@ def main():
         print(f"[fixture] prims={fixture_prim_paths}; contact threshold="
               f"{args_cli.fixture_contact_threshold} N; reject_on_contact={args_cli.fixture_reject_on_contact}",
               flush=True)
+    if args_cli.reversed_holder:
+        from s800_fixture import quat_mul
+        # Fixture was already placed with the original pose; rotate robot only.
+        env_cfg.scene.robot.init_state.rot = tuple(quat_mul(
+            (0., 0., 0., 1.), env_cfg.scene.robot.init_state.rot))
     # create environment
     env = gym.make(args_cli.task, cfg=env_cfg)
 
@@ -355,7 +393,7 @@ def main():
     split_motion = None
     if args_cli.leg_sweep != "all":
         from s800_motion import split_leg_motion
-        split_motion = split_leg_motion(joint_order, args_cli.leg_sweep, args_cli.hip_pitch_hold)
+        split_motion = split_leg_motion(joint_order, args_cli.leg_sweep, args_cli.hip_pitch_hold, reversed_holder=args_cli.reversed_holder, knee_yaw_out=args_cli.knee_yaw_out)
         selected = split_motion[2]
         print(f"[leg_sweep] {args_cli.leg_sweep}; excited={[joint_order[i] for i in selected]}")
     gt_vector = torch.cat([x.flatten() for x in (armature, damping, friction, bias, time_lag)])
@@ -511,6 +549,8 @@ def main():
                     signed_amplitude_rad=amplitude.cpu(), planned_clearance=planned_report,
                     fixture_joint_ranges=fixture_joint_plan, scale_factor=scale_factor)
     if split_motion is not None:
+        metadata["reversed_holder"] = args_cli.reversed_holder
+        metadata["knee_yaw_out"] = args_cli.knee_yaw_out
         metadata["leg_sweep"] = args_cli.leg_sweep
         metadata["hip_pitch_hold"] = args_cli.hip_pitch_hold if args_cli.leg_sweep in ("knee_ankle", "knee_pitch", "ankle_pitch", "ankle_roll") else None
     if wrist_diagnostic:
