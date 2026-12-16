@@ -8,6 +8,8 @@ It enables accurate actuator modeling and robust adaptation between simulation t
 
 ---
 
+[T800 Pro 分组扫频与仿真验证](docs/t800pro_single_part.md)
+
 ## 🤖🐾 What is PACE?
 
 PACE (Precise Adaptation through Continuous Evolution) bridges the gap between simulation and real hardware by:

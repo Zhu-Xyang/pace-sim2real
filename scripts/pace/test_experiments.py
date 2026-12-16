@@ -19,6 +19,18 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ExperimentTests(unittest.TestCase):
+    def test_static_assets_and_explicit_kit_args(self):
+        from kit_startup import pace_kit_args
+        defaults = pace_kit_args().split()
+        self.assertIn("--/app/material/disableMdlReload=true", defaults)
+        self.assertIn("--/app/extensions/fsWatcherEnabled=false", defaults)
+        custom = "--/app/material/disableMdlReload=false --/app/window/width=800"
+        result = pace_kit_args(custom)
+        self.assertIn(custom, result)
+        self.assertNotIn("--/app/material/disableMdlReload=true", result)
+        self.assertIn("--/app/extensions/fsWatcherEnabled=false", result)
+        self.assertEqual(pace_kit_args(result), result)
+
     def test_split_leg_optimizer_only_changes_six_joints(self):
         import json
         names = json.loads((ROOT / 'scripts/pace/trajectory_plans/s800_legs_sim_20261012_22dof.json').read_text())['joint_order']
@@ -60,7 +72,7 @@ class ExperimentTests(unittest.TestCase):
         torch.testing.assert_close(center[selected], torch.zeros(2))
         torch.testing.assert_close(amplitude[selected], torch.full((2,), .5))
         knees = select_leg_sweep(names, 'knee_pitch')
-        torch.testing.assert_close(center[knees], torch.full((2,), 1.6))
+        torch.testing.assert_close(center[knees], torch.full((2,), 2.10))
         torch.testing.assert_close(amplitude[knees], torch.zeros(2))
 
     def test_expanded_bounds_preserve_frozen_joints_delay_and_original(self):
@@ -110,9 +122,9 @@ class ExperimentTests(unittest.TestCase):
         cc, aa = scaled_nominal_motion(names, [0, 1, 2], .8)
         for wave in (-1., 0., 1.):
             torch.testing.assert_close((cc+wave*aa)[:3], ((c+wave*a)*.8)[:3])
-        self.assertAlmostEqual(float(cc[0]), .036)
-        self.assertAlmostEqual(float(cc[1]), -.036)
-        self.assertAlmostEqual(float(cc[2]), .4184)
+        self.assertAlmostEqual(float(cc[0]), .128)
+        self.assertAlmostEqual(float(cc[1]), -.128)
+        self.assertAlmostEqual(float(cc[2]), .08)
         torch.testing.assert_close(cc[3:], c[3:])
         torch.testing.assert_close(aa[3:], a[3:])
         for invalid in (0., -1., 1.1, float("nan")):
@@ -201,14 +213,20 @@ class ExperimentTests(unittest.TestCase):
 
     def test_leg_plan_preserves_center_and_rejects_crossed_legacy_sweep(self):
         from s800_clearance import LegClearance, with_midpoints
-        from s800_motion import nominal_motion, choose_leg_motion
+        import json
+        from s800_motion import choose_leg_motion
         path = ROOT / "source/pace_sim2real/pace_sim2real/tasks/manager_based/pace/s800_pace_env_cfg.py"
         tree = ast.parse(path.read_text())
         node = next(n for n in ast.walk(tree) if isinstance(n, ast.AnnAssign)
                     and isinstance(n.target, ast.Name) and n.target.id == "joint_order")
         names = ast.literal_eval(node.value)
         checker = LegClearance(ROOT / "assets_robot/engineai_S800/urdf/serial_s800_lock_wrist_torso.urdf", names)
-        center, amplitude = nominal_motion(names)
+        # The crossed sweep is the October plan, not the current hanging stance.
+        plan = json.loads((ROOT / "scripts/pace/trajectory_plans/s800_legs_sim_20261012_22dof.json").read_text())
+        self.assertEqual(plan["joint_order"], names)
+        center, amplitude = torch.tensor(plan["center_rad"]), torch.tensor(plan["signed_amplitude_rad"])
+        center[:12] /= .8
+        amplitude[:12] /= .8
         self.assertAlmostEqual(float(center[1]), .045)
         self.assertAlmostEqual(float(center[3]), .523)
         wave = np.zeros((401, len(names)))

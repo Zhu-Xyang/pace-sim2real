@@ -1,4 +1,4 @@
-"""Run the three S800 experiments sequentially, with isolated datasets and logs."""
+"""Run grouped S800 or T800 Pro experiments sequentially, with isolated datasets and logs."""
 
 import argparse
 from datetime import datetime
@@ -13,6 +13,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    tasks = {"Isaac-Pace-S800-v0": "s800", "Isaac-Pace-T800Pro-v0": "t800pro"}
+    parser.add_argument("--task", choices=tasks, default="Isaac-Pace-S800-v0")
+    parser.add_argument("--device", help="Isaac Lab device for both collection and fit, e.g. cpu or cuda:0")
     # torso 组已随 J12_TORSO_YAW 锁定而消失（见 docs/s800_single_part.md §8）
     parser.add_argument("--groups", nargs="+", choices=("legs", "arms"), default=["legs", "arms"])
     parser.add_argument("--delay_mode", choices=("command", "torque"), default="command")
@@ -30,11 +33,12 @@ def main():
     parser.add_argument("--smoke", action="store_true", help="1.2-second recordings, 8 environments, two fit iterations")
     parser.add_argument("--check_only", action="store_true", help="Only collect and verify full-length replay; skip optimization")
     args = parser.parse_args()
+    robot = tasks[args.task]
     stamp = datetime.now().strftime("%y_%m_%d_%H-%M-%S")
     label = ("smoke_" if args.smoke else "experiment_") + stamp
-    root = ROOT / "logs" / "pace" / "s800_groups" / label
+    root = ROOT / "logs" / "pace" / f"{robot}_groups" / label
     root.mkdir(parents=True)
-    data_root = ROOT / "data" / "s800_sim" / label
+    data_root = ROOT / "data" / f"{robot}_sim" / label
     print(f"Experiment: {root}", flush=True)
 
     def run(script, arguments, logfile):
@@ -56,7 +60,9 @@ def main():
 
     for group in args.groups:
         dataset = data_root / recording_name(group, args.delay_mode)
-        common = ["--headless", "--group", group, "--delay_mode", args.delay_mode]
+        common = ["--headless", "--task", args.task, "--group", group, "--delay_mode", args.delay_mode]
+        if args.device:
+            common += ["--device", args.device]
         collect = [*common, "--no-plot", "--delay_steps", args.delay_steps, "--output", dataset,
                    "--max_frequency", args.max_frequency, "--duration", 1. if args.smoke else args.duration]
         if args.smoke:

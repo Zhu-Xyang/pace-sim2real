@@ -8,9 +8,17 @@
      而不是以 fixed 类型留在 articulation 里（actuator 的正则是「key→关节」单向校验，
      那种情况不会报错，只会静默拿到 USD 默认的增益/限幅）
 """
-from isaaclab.app import AppLauncher
+import argparse
 
-app = AppLauncher(headless=True)
+from isaaclab.app import AppLauncher
+from pace.kit_startup import pace_kit_args
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--task", default="Isaac-Pace-S800-v0")
+parser.add_argument("--device", default="cuda:0")
+args = parser.parse_args()
+
+app = AppLauncher(headless=True, device=args.device, kit_args=pace_kit_args())
 simulation_app = app.app
 
 import gymnasium as gym  # noqa: E402
@@ -18,8 +26,7 @@ from isaaclab_tasks.utils import parse_env_cfg  # noqa: E402
 
 import pace_sim2real.tasks  # noqa: E402,F401  注册环境
 
-# S800PaceEnvCfg 的 cfg 是必填参数，不能裸 gym.make
-env = gym.make("Isaac-Pace-S800-v0", cfg=parse_env_cfg("Isaac-Pace-S800-v0", device="cuda:0", num_envs=1))
+env = gym.make(args.task, cfg=parse_env_cfg(args.task, device=args.device, num_envs=1))
 articulation = env.unwrapped.scene["robot"]
 joint_order = env.unwrapped.cfg.sim2real.joint_order
 

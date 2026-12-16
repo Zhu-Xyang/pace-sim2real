@@ -1,4 +1,4 @@
-"""Per-run hip hold gains for knee-only excitation (no simulator imports)."""
+"""Per-run hold gains for split leg excitation (no simulator imports)."""
 import math
 import re
 
@@ -38,4 +38,29 @@ def apply_hip_hold_gains(actuator, joint_names, mode, kp=None, kd=None):
                 resolved[name] = float(value)
         updates[attr] = resolved
     for attr, values in updates.items():
+        setattr(actuator, attr, values)
+
+
+def apply_stand_holds(actuator, joint_names, mode, stand):
+    """Keep sweep gains on the excited pair and use stand gains for selected holds."""
+    held_hips = {"hip_yaw": ("HIP_PITCH", "HIP_ROLL"), "hip_pitch": ("HIP_ROLL", "HIP_YAW")}
+    if mode not in (*held_hips, "knee_pitch"):
+        raise ValueError(f"Unsupported stand hold: {mode}")
+    for attr, key in (("stiffness", "kp"), ("damping", "kd")):
+        original = getattr(actuator, attr)
+        values = {}
+        for name in joint_names:
+            kind = name[4:-2]
+            if mode == "knee_pitch" and kind in ("ANKLE_PITCH", "ANKLE_ROLL"):
+                # Keep the low ankle gains for hanging knee trials.
+                kp, kd = (90., 1.) if kind == "ANKLE_PITCH" else (17.16, .5)
+                values[name] = kp if key == "kp" else kd
+            elif (mode == "knee_pitch" and kind != "KNEE_PITCH") or kind in held_hips.get(mode, ()):
+                values[name] = float(stand[name][key])
+            else:
+                matches = ([v for pattern, v in original.items() if re.fullmatch(pattern, name)]
+                           if isinstance(original, dict) else [original])
+                if len(matches) != 1:
+                    raise ValueError(f"Ambiguous sweep gain: {attr} {name}")
+                values[name] = matches[0]
         setattr(actuator, attr, values)

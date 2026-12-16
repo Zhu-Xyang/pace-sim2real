@@ -50,19 +50,28 @@ def configure(env_cfg, kp, kd):
     """Opt-in collector configuration; leave the default fit/22-DoF config intact."""
     if not all(math.isfinite(v) and v >= 0 for v in (kp, kd)):
         raise ValueError("wrist_kp and wrist_kd must be finite and nonnegative")
-    if not USD.is_file() or not URDF.is_file():
+    cfg = env_cfg.scene.robot
+    t800pro = getattr(env_cfg.sim2real, "robot_name", None) == "t800pro_sim"
+    urdf = (Path(cfg.spawn.asset_path).with_name("serial_t800pro_pace_26dof.urdf")
+            if t800pro else URDF)
+    if not urdf.is_file():
+        raise FileNotFoundError(urdf)
+    if not t800pro and not USD.is_file():
         raise FileNotFoundError(f"Prepare URDF and convert first: {USD}")
     old = list(env_cfg.sim2real.joint_order)
     if len(old) != 22 or set(old) & set(WRISTS):
         raise ValueError("Wrist diagnostic expects the original 22-DoF configuration")
     names = sorted(old + list(WRISTS))
-    root = ET.parse(URDF).getroot()
+    root = ET.parse(urdf).getroot()
     moving = {j.get("name") for j in root.findall("joint") if j.get("type") != "fixed"}
     if moving != set(names):
         raise ValueError("26-DoF URDF and requested joint set differ")
     limits = {n: float(root.find(f"joint[@name='{n}']/limit").get("effort")) for n in names}
-    cfg = env_cfg.scene.robot
-    cfg.spawn.usd_path = str(USD)
+    if t800pro:
+        cfg.spawn.asset_path = str(urdf)
+        cfg.spawn.usd_dir = str(urdf.parents[1] / "usd_wrist_diagnostic")
+    else:
+        cfg.spawn.usd_path = str(USD)
     base = deepcopy(cfg.actuators["joints"])
     base.joint_names_expr = old
     wrist = deepcopy(base)
@@ -88,7 +97,7 @@ def configure(env_cfg, kp, kd):
     env_cfg.sim2real.bounds_params = bounds
     return {"mode": "wrist_hold_26dof", "wrist_names": list(WRISTS), "wrist_kp": kp, "wrist_kd": kd,
             "wrist_target_rad": 0., "urdf_effort_limit": torch.tensor([limits[n] for n in names]),
-            "limit_source": str(URDF), "urdf_sha256": hashlib.sha256(URDF.read_bytes()).hexdigest(),
+            "limit_source": str(urdf), "urdf_sha256": hashlib.sha256(urdf.read_bytes()).hexdigest(),
             "limitations": "URDF limits are a reference, not a captured SDK runtime GetTorqueLimit result. "
                            "Synthetic dynamics; starts at target, no hardware entry/gain transition replay. "
                            "Torso/head/fingers remain mechanically fixed; fixture not modeled."}

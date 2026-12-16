@@ -12,8 +12,10 @@ import os
 import sys
 from pathlib import Path
 from experiment_utils import (build_joint_groups, select_groups, recording_name, configure_delay,
-                              actuator_metadata, validate_recording, freeze_unfitted_truth,
+                              actuator_metadata, validate_recording, validate_robot, freeze_unfitted_truth,
                               expand_fit_bounds, select_leg_sweep, configure_s800_multirate, multirate_metadata)
+
+from kit_startup import pace_kit_args
 
 from isaaclab.app import AppLauncher
 
@@ -29,7 +31,8 @@ parser.add_argument("--data", type=str, help="数据路径；相对路径从 dat
 parser.add_argument("--wrist_hold", action="store_true",
                     help="26 DoF 真机手臂拟合：腕按记录增益保持，拟合/损失仅含10个肩肘关节。")
 parser.add_argument("--leg_sweep", choices=("all", "hips", "knee_ankle", "hip_pitch", "hip_roll", "hip_yaw", "knee_pitch", "ankle_pitch", "ankle_roll"), default="all",
-                    help="配合 --group legs，仅优化所选六个腿部关节。")
+                    help="配合 --group legs，仅优化指定腿部关节。")
+parser.add_argument("--anti_phase", action="store_true", help="读取并校验 T800 Pro 左右腿反相采集数据。")
 parser.add_argument("--allow_partial_recording", action="store_true",
                     help="显式允许标记为 partial_diagnostic 的中止记录，仅用于诊断拟合。")
 parser.add_argument("--delay_mode", choices=("command", "torque"), default=None,
@@ -94,6 +97,7 @@ if args_cli.floor_test and args_cli.bounds_scale != 1:
     parser.error("--floor_test 不能与扩大 bounds 同时使用")
 
 # launch omniverse app
+args_cli.kit_args = pace_kit_args(args_cli.kit_args)
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
 
@@ -120,22 +124,27 @@ def main():
     if args_cli.max_iterations is not None and args_cli.max_iterations < 1:
         raise ValueError("max_iterations must be positive")
     active_groups, selected = select_groups(args_cli.group, env_cfg.sim2real.joint_order)
+    if args_cli.anti_phase and (env_cfg.sim2real.robot_name != "t800pro_sim" or
+                                args_cli.leg_sweep not in ("hip_pitch", "knee_pitch")):
+        raise ValueError("--anti_phase requires T800 Pro hip_pitch or knee_pitch")
     if args_cli.leg_sweep != "all":
         if args_cli.group != "legs" or args_cli.wrist_hold:
             raise ValueError("leg_sweep requires --group legs without --wrist_hold")
-        if not args_cli.data:
+        if not args_cli.data and env_cfg.sim2real.robot_name != "t800pro_sim":
             raise ValueError("Split leg fit requires an explicit --data path")
         selected = select_leg_sweep(env_cfg.sim2real.joint_order, args_cli.leg_sweep)
         active_groups = [args_cli.leg_sweep]
     group_label = "all" if active_groups is None else "_".join(active_groups)
-    default_mode = "command" if active_groups else "torque"
+    default_mode = "command" if active_groups or env_cfg.sim2real.robot_name == "t800pro_sim" else "torque"
     requested_mode = args_cli.delay_mode or default_mode
     default_data = (Path(env_cfg.sim2real.data_dir) if active_groups is None else
-                    Path(env_cfg.sim2real.robot_name) / recording_name(args_cli.group, requested_mode))
+                    Path(env_cfg.sim2real.robot_name) / recording_name(
+                        args_cli.group, requested_mode, args_cli.leg_sweep, anti_phase=args_cli.anti_phase))
     data_file = Path(args_cli.data) if args_cli.data else default_data
     if not data_file.is_absolute():
         data_file = project_root() / "data" / data_file
     data = torch.load(data_file, map_location="cpu", weights_only=True)
+    validate_robot(data.get("experiment", {}), env_cfg.sim2real.robot_name)
     partial = data.get("quality", {}).get("partial_diagnostic", False)
     if partial:
         if not args_cli.allow_partial_recording:
@@ -144,6 +153,8 @@ def main():
               "contact not ruled out; results are not validated hardware parameters", flush=True)
     if args_cli.leg_sweep != "all":
         recorded = data.get("experiment", {})
+        if args_cli.anti_phase and not recorded.get("anti_phase", False):
+            raise ValueError("Expected an anti-phase recording")
         recorded_mode = (recorded.get("joint_type") or recorded.get("leg_sweep", "")).lower()
         if recorded_mode != args_cli.leg_sweep:
             raise ValueError("Requested leg_sweep differs from recording metadata")
@@ -231,8 +242,8 @@ def main():
 
     log_name = env_cfg.sim2real.robot_name if active_groups is None else f"{env_cfg.sim2real.robot_name}_{group_label}_{mode}"
     log_dir = args_cli.log_dir or project_root() / "logs" / "pace" / log_name
-    validate_recording(data, joint_order, selected,
-                       actuator_metadata(env, env_cfg, sim_joint_ids, mode),
+    current = actuator_metadata(env, env_cfg, sim_joint_ids, mode)
+    validate_recording(data, joint_order, selected, current,
                        s800_multirate=args_cli.s800_multirate,
                        allow_real_delay_override=args_cli.delay_mode is not None,
                        allow_fixture_contact=args_cli.allow_fixture_contact)
@@ -360,7 +371,7 @@ def main():
                    "bounds_scale": args_cli.bounds_scale,
                    "original_bounds": original_bounds.cpu(),
                    "sigma": env_cfg.sim2real.cmaes.sigma if args_cli.sigma is None else args_cli.sigma,
-                   "usd_path": getattr(env_cfg.scene.robot.spawn, "usd_path", None)}
+                   "usd_path": current.get("usd_path", getattr(env_cfg.scene.robot.spawn, "usd_path", None))}
 
     if args_cli.s800_multirate:
         data["fit"]["timing"] = multirate_metadata()

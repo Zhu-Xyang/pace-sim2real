@@ -1,6 +1,8 @@
 """Shared grouping and recording checks; importable without starting Isaac Sim."""
 
+import hashlib
 import math
+from pathlib import Path
 
 import torch
 
@@ -63,8 +65,30 @@ def select_groups(group, joint_order):
     return names, indices
 
 
-def recording_name(group, delay_mode):
-    return "chirp_data.pt" if group == "all" else f"chirp_{group.replace(',', '_')}_{delay_mode}.pt"
+def recording_name(group, delay_mode, leg_sweep="all", *, anti_phase=False):
+    suffix = "" if leg_sweep == "all" else f"_{leg_sweep}"
+    if anti_phase:
+        if group != "legs" or leg_sweep not in ("hip_pitch", "knee_pitch"):
+            raise ValueError("anti_phase requires --group legs --leg_sweep hip_pitch or knee_pitch")
+        suffix += "_anti_phase"
+    return "chirp_data.pt" if group == "all" else f"chirp_{group.replace(',', '_')}_{delay_mode}{suffix}.pt"
+
+
+def validate_robot(recorded, robot_name):
+    """The two robots have identical joint names. Legacy untagged files predate T800 Pro."""
+    source = recorded.get("robot_name")
+    if source != robot_name and (source is not None or robot_name == "t800pro_sim"):
+        raise ValueError(f"Robot mismatch: recording={source}, environment={robot_name}")
+
+
+def check_target_limits(commands, bias, limits, joint_order):
+    """Compare physical targets in configuration order to the loaded articulation."""
+    physical = commands + bias
+    invalid = ~torch.isfinite(physical) | (physical < limits[:, 0]) | (physical > limits[:, 1])
+    if invalid.any():
+        frame, i = invalid.nonzero()[0].tolist()
+        raise ValueError(f"Target plus encoder bias outside limits for {joint_order[i]} at sample {frame}: "
+                         f"{physical[frame, i].item()} vs {limits[i].tolist()}")
 
 
 LEG_JOINT_TYPES = ("hip_pitch", "hip_roll", "hip_yaw", "knee_pitch", "ankle_pitch", "ankle_roll")
@@ -163,15 +187,28 @@ def freeze_unfitted_truth(bounds, data, joint_order, selected, warm_start=None):
 
 def actuator_metadata(env, cfg, joint_ids, delay_mode):
     robot = env.unwrapped.scene["robot"]
+    if sorted(robot.joint_names) != sorted(cfg.sim2real.joint_order):
+        raise ValueError("Articulation and configured joint sets differ")
+    spawn = cfg.scene.robot.spawn
+    if hasattr(spawn, "asset_path"):
+        path = Path(spawn.asset_path)
+        asset = {"asset": path.name, "urdf_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        if spawn.usd_dir:
+            asset["usd_path"] = str(Path(spawn.usd_dir) / (spawn.usd_file_name or path.with_suffix(".usd").name))
+    else:
+        asset = {"asset": spawn.usd_path}
     values = {key: torch.zeros(robot.num_joints) for key in ("kp", "kd", "effort_limit", "velocity_limit")}
     for actuator in robot.actuators.values():
+        indices = actuator.joint_indices
+        if isinstance(indices, torch.Tensor):
+            indices = indices.cpu()
         for key, attr in (("kp", "stiffness"), ("kd", "damping"),
                           ("effort_limit", "effort_limit"), ("velocity_limit", "velocity_limit")):
-            values[key][actuator.joint_indices] = getattr(actuator, attr)[0].detach().cpu()
+            values[key][indices] = getattr(actuator, attr)[0].detach().cpu()
     return {
         "delay_mode": delay_mode, "physics_dt": cfg.sim.dt, "decimation": cfg.decimation,
         "self_collisions": cfg.scene.robot.spawn.articulation_props.enabled_self_collisions,
-        "asset": cfg.scene.robot.spawn.usd_path,
+        "robot_name": cfg.sim2real.robot_name, **asset,
         **{key: value[joint_ids.cpu().long()] for key, value in values.items()},
     }
 
@@ -203,10 +240,10 @@ def validate_recording(data, joint_order, selected, current, *, allow_fixture_co
         or (current["physics_dt"], current["decimation"], current["delay_mode"]) != (.001, 5, "torque")
     ):
         raise ValueError("Expected 5 ms real samples and five 1 ms torque replay steps")
-    for key in ("delay_mode", "physics_dt", "decimation", "self_collisions", "asset"):
+    for key in ("delay_mode", "physics_dt", "decimation", "self_collisions", "asset", "urdf_sha256"):
         if s800_multirate and key in ("physics_dt", "decimation"):
             continue  # the two grids and sample timestamps were checked above
-        if key in recorded and recorded[key] != current[key]:
+        if key in recorded and recorded[key] != current.get(key):
             if (key == "delay_mode" and allow_real_delay_override
                     and recorded.get("runtime_simulation") is False and "gt" not in data):
                 print(f"[experiment] Real recording delay model override: {recorded[key]} -> {current[key]}; source metadata unchanged")

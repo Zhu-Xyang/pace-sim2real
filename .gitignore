@@ -89,3 +89,10 @@ tests/
 # real test report
 **/docs/reports/s800_real/*
 **/docs/reports/*
+
+# Keep the original T800 Pro package and PD snapshot. Ignore regenerated assets.
+/assets_robot/t800pro/meshes/
+/assets_robot/t800pro/urdf/
+/assets_robot/t800pro/motors.json
+/assets_robot/t800pro/usd_locked/
+/assets_robot/t800pro/usd_wrist_diagnostic/

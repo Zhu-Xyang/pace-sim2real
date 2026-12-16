@@ -11,13 +11,16 @@ import math
 from pathlib import Path
 from datetime import datetime
 import json
-from experiment_utils import (select_groups, recording_name, configure_delay, group_chirp, actuator_metadata)
+from experiment_utils import (select_groups, recording_name, configure_delay, group_chirp, actuator_metadata,
+                              validate_robot, check_target_limits)
+
+from kit_startup import pace_kit_args
 
 from isaaclab.app import AppLauncher
 
 # add argparse arguments
 parser = argparse.ArgumentParser(description="Pace agent for Isaac Lab environments.")
-parser.add_argument("--knee_yaw_out", action="store_true", help="Hanging knee preview: hip yaw L=-1.42/R=+1.42 rad, no holder")
+parser.add_argument("--knee_yaw_out", action="store_true", help="Hanging knee preview: mirrored hip yaw, no holder")
 parser.add_argument("--reversed_holder", action="store_true", help="Upright robot turned 180 deg relative to fixture; flexed-knee preview")
 parser.add_argument("--num_envs", type=int, default=1, help="Number of environments to simulate.")
 # parser.add_argument("--task", type=str, default="Isaac-Pace-Anymal-D-v0", help="Name of the task.")
@@ -28,9 +31,9 @@ parser.add_argument("--grouped_sweep", action=argparse.BooleanOptionalAction, de
                     help="使用逐关节 3/6 Hz 上限，左右对应关节同相位；与 --group 的部位分组不同。")
 parser.add_argument("--duration", type=float, default=20.0, help="Duration of the chirp signal in seconds.")
 parser.add_argument("--group", choices=("all", "legs", "torso", "arms"), default="all",
-                    help="只激励这一组，其余关节维持中心目标；arms 含手腕、不含手指。")
+                    help="只激励这一组，其余关节维持中心目标。arms 扫肩肘，腕部不激励。")
 parser.add_argument("--delay_mode", choices=("command", "torque"), default=None,
-                    help="分组实验默认 command；原全身实验默认 torque。")
+                    help="T800 Pro 和分组实验默认 command，S800 全身实验默认 torque。")
 parser.add_argument("--delay_steps", type=int, default=4, help="200hz下仿真注入的整数延时步数。")
 parser.add_argument("--rest", type=float, default=1.0, help="扫频前后各静止多少秒。")
 parser.add_argument("--ramp", type=float, default=2.0, help="扫频首尾各淡入淡出多少秒。")
@@ -49,6 +52,8 @@ parser.add_argument("--replay_recording", type=Path, help="完整导出PT：逐�
 parser.add_argument("--trajectory_plan", type=Path, default=None, help="读取之前保存的 trajectory.json 中的中心和幅值，仍须通过检查。")
 parser.add_argument("--leg_sweep", choices=("all", "hips", "knee_ankle", "hip_pitch", "hip_roll", "hip_yaw", "knee_pitch", "ankle_pitch", "ankle_roll"), default="all",
                     help="legs 分两次采集：hips 仅扫髋；knee_ankle 抬髋保持、按历史幅值扫膝踝。")
+parser.add_argument("--anti_phase", action="store_true",
+                    help="T800 Pro 悬吊仿真，单扫 hip_pitch 或 knee_pitch 时左右腿反相。")
 parser.add_argument("--hip_hold_kp", type=float, nargs=3, metavar=("PITCH", "ROLL", "YAW"),
                     help="仅 knee_pitch 扫频：双侧 hip 保持 Kp；不传则沿用配置。")
 parser.add_argument("--hip_hold_kd", type=float, nargs=3, metavar=("PITCH", "ROLL", "YAW"),
@@ -76,7 +81,7 @@ parser.add_argument("--wrist_diagnostic", action="store_true",
 parser.add_argument("--wrist_kp", type=float, default=20., help="wrist diagnostic 保持 Kp，2026-11-05 仿真基线。")
 parser.add_argument("--wrist_kd", type=float, default=1., help="wrist diagnostic 保持 Kd，2026-11-05 仿真基线。")
 parser.add_argument("--encoder_bias", type=float, default=None,
-                    help="仿真注入编码器偏置 rad；普通采集默认 .05，wrist diagnostic 默认 0。")
+                    help="仿真注入编码器偏置 rad；S800 普通采集默认 .05，T800 Pro 和腕部诊断默认 0。")
 # ── 对照组：全场统一 GT ──────────────────────────────────────────────────
 # 目的：隔离「搜索维度」这一个变量。
 # ANYmal 的 round-trip 能到 <1%，一个尚未排除的原因是它的 GT 全场统一
@@ -99,6 +104,7 @@ AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 
 # launch omniverse app
+args_cli.kit_args = pace_kit_args(args_cli.kit_args)
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
 
@@ -124,8 +130,15 @@ def main():
     if args_cli.num_envs != 1:
         raise ValueError("Data collection requires --num_envs 1")
     env_cfg.seed = args_cli.seed
-    if env_cfg.sim2real.robot_name != "s800_sim":
-        raise ValueError("This collector contains S800-specific truth and trajectories")
+    robot_name = env_cfg.sim2real.robot_name
+    if robot_name not in ("s800_sim", "t800pro_sim"):
+        raise ValueError("This collector supports S800 and T800 Pro")
+    t800pro = robot_name == "t800pro_sim"
+    robot_label = "T800 Pro" if t800pro else "S800"
+    if t800pro:
+        motors = json.loads((project_root() / "assets_robot/t800pro/motors.json").read_text())
+        if args_cli.fixture and not args_cli.fixture_plan:
+            raise ValueError("T800 Pro needs an explicit --fixture_plan instead of the S800 stand")
     if args_cli.scale_factor is not None and (args_cli.trajectory_profile != "scaled_legacy" or args_cli.trajectory_plan):
         raise ValueError("scale_factor requires scaled_legacy without a trajectory_plan")
     if args_cli.leg_sweep != "all" and (args_cli.group != "legs" or
@@ -133,14 +146,18 @@ def main():
         raise ValueError("leg_sweep requires --group legs --trajectory_profile legacy, without trajectory_plan/scale_factor")
     if args_cli.replay_params and not args_cli.replay_recording:
         raise ValueError("replay_params requires replay_recording")
+    fixture_requested = args_cli.fixture or args_cli.fixture_plan is not None
+    if args_cli.anti_phase and (not t800pro or fixture_requested or args_cli.leg_sweep not in ("hip_pitch", "knee_pitch")
+                                or args_cli.replay_recording or args_cli.knee_yaw_out):
+        raise ValueError("--anti_phase requires T800 Pro hip_pitch or knee_pitch without fixture, knee_yaw_out or replay")
     if args_cli.knee_yaw_out:
         if (args_cli.leg_sweep != "knee_pitch" or args_cli.reversed_holder
-                or args_cli.fixture or args_cli.replay_recording):
+                or fixture_requested or args_cli.replay_recording):
             raise ValueError("knee_yaw_out requires knee_pitch without holder/replay")
     if args_cli.reversed_holder:
         if args_cli.leg_sweep not in ("hip_pitch", "knee_pitch") or args_cli.replay_recording:
             raise ValueError("reversed_holder requires hip_pitch/knee_pitch, without replay")
-        if not args_cli.fixture or args_cli.fixture_joint_check:
+        if not fixture_requested or args_cli.fixture_joint_check:
             raise ValueError("reversed_holder requires --fixture --no-fixture_joint_check (old stand heuristic is not applicable)")
     replay = None
     if args_cli.replay_recording:
@@ -152,7 +169,8 @@ def main():
         if replay["joint_names"] != env_cfg.sim2real.joint_order:
             raise ValueError("Replay joint order mismatch")
         rec = replay["experiment"]
-        if rec.get("leg_sweep") != args_cli.leg_sweep:
+        validate_robot(rec, robot_name)
+        if rec.get("leg_sweep", "all") != args_cli.leg_sweep or rec.get("group") != args_cli.group:
             raise ValueError("Replay group mismatch")
         for key in ("duration", "rest", "ramp"):
             setattr(args_cli, key, rec[key])
@@ -164,48 +182,27 @@ def main():
         print(f"[replay] recorded targets, PD and initial state from {args_cli.replay_recording}")
     # Single-joint previews: deployment hold gains; preserve the excited pair PD.
     # Recorded replay must retain its own gains. Explicit hip CLI overrides below win.
-    if args_cli.leg_sweep in ("knee_pitch", "hip_yaw") and not args_cli.replay_recording:
-        import re
-        # hip_yaw snapshot: SDK assets/config/robot_s/pd_stand/robot.yaml,
-        # 2026-11-17; normal stand gains without extra hip/torso multipliers.
-        hold_file = ("knee_pd_stand_gains.json" if args_cli.leg_sweep == "knee_pitch"
-                     else "hip_yaw_pd_stand_gains.json")
-        nominal = json.loads((Path(__file__).with_name(hold_file)).read_text())
-        actuator = env_cfg.scene.robot.actuators["joints"]
-        for attr, column in (("stiffness", 3), ("damping", 4)):
-            original = getattr(actuator, attr)
-            values = {}
-            for name in env_cfg.sim2real.joint_order:
-                kind = name[4:-2] if name.endswith(("_L", "_R")) else name[4:]
-                # Hanging yaw preview: only pitch/roll holds use stand gains.
-                # Keep knee/ankle/arm gains from the original simulation config.
-                keep_original = (kind == args_cli.leg_sweep.upper() or
-                                 (args_cli.leg_sweep == "knee_pitch" and
-                                  kind in ("ANKLE_PITCH", "ANKLE_ROLL")) or
-                                 (args_cli.leg_sweep == "hip_yaw" and
-                                  kind not in ("HIP_PITCH", "HIP_ROLL")))
-                if keep_original:
-                    matches = ([v for pattern, v in original.items() if re.fullmatch(pattern, name)]
-                               if isinstance(original, dict) else [original])
-                    if len(matches) != 1:
-                        raise ValueError(f"Ambiguous sweep gain: {attr} {name}")
-                    values[name] = matches[0]
-                    # Knee holder preview: lower ankle PD than stand (800/2,
-                    # 100/2), without changing other experiments' ankle gains.
-                    if args_cli.leg_sweep == "knee_pitch" and kind in ("ANKLE_PITCH", "ANKLE_ROLL"):
-                        ankle_pd = {"ANKLE_PITCH": (90.0, 1.0), "ANKLE_ROLL": (17.16, 0.5)}
-                        values[name] = ankle_pd[kind][0 if attr == "stiffness" else 1]
-                else:
-                    values[name] = float(nominal[name]["kp" if attr == "stiffness" else "kd"])
-            setattr(actuator, attr, values)
-        scope = "hip_pitch/hip_roll only" if args_cli.leg_sweep == "hip_yaw" else "non-knee/non-ankle joints"
-        print(f"[hold] {hold_file}; stand gains applied to {scope}; sweep PD retained")
+    stand_modes = ("knee_pitch", "hip_yaw", "hip_pitch") if t800pro else ("knee_pitch", "hip_yaw")
+    if args_cli.leg_sweep in stand_modes and not args_cli.replay_recording:
+        from hip_hold_gains import apply_stand_holds
+        if t800pro:
+            hold_file = "T800 Pro pd_stand"
+            nominal = motors
+        else:
+            hold_file = ("knee_pd_stand_gains.json" if args_cli.leg_sweep == "knee_pitch"
+                         else "hip_yaw_pd_stand_gains.json")
+            nominal = json.loads((Path(__file__).with_name(hold_file)).read_text())
+        apply_stand_holds(env_cfg.scene.robot.actuators["joints"], env_cfg.sim2real.joint_order,
+                          args_cli.leg_sweep, nominal)
+        print(f"[hold] {hold_file}; {args_cli.leg_sweep} sweep PD retained")
     if args_cli.reversed_holder and args_cli.leg_sweep == "knee_pitch":
         # Retain strong pitch hold; restore lower-stiffness simulation holds
         # for roll/yaw and the original more-damped ankle pitch setting.
         hold_pd = {"HIP_PITCH": (1188.0, 27.5), "HIP_ROLL": (200.0, 22.565),
                    "HIP_YAW": (25.0, 1.0), "ANKLE_PITCH": (90.0, 5.0268),
                    "ANKLE_ROLL": (17.16, 0.5)}
+        if t800pro:
+            del hold_pd["HIP_PITCH"]  # keep the T800 Pro stand gains set above
         actuator = env_cfg.scene.robot.actuators["joints"]
         for name in env_cfg.sim2real.joint_order:
             kind = name[4:-2] if name.endswith(("_L", "_R")) else name[4:]
@@ -236,7 +233,7 @@ def main():
                          args_cli.hip_hold_kp, args_cli.hip_hold_kd)
     if args_cli.hip_hold_kp is not None or args_cli.hip_hold_kd is not None:
         print(f"[hip_hold] pitch/roll/yaw Kp={args_cli.hip_hold_kp}, Kd={args_cli.hip_hold_kd}; None=configuration")
-    mode = args_cli.delay_mode or ("command" if args_cli.group != "all" else "torque")
+    mode = args_cli.delay_mode or ("command" if t800pro or args_cli.group != "all" else "torque")
     configure_delay(env_cfg, mode)
     if args_cli.self_collisions is not None:
         env_cfg.scene.robot.spawn.articulation_props.enabled_self_collisions = args_cli.self_collisions
@@ -251,7 +248,6 @@ def main():
     # 因此和 data collection 的 num_envs=1 约束一起检查。
     fixture_spec = None
     fixture_prim_paths = []
-    fixture_requested = args_cli.fixture or args_cli.fixture_plan is not None
     if args_cli.fixture_contact_threshold < 0 or not math.isfinite(args_cli.fixture_contact_threshold):
         raise ValueError("fixture_contact_threshold must be finite and nonnegative")
     if fixture_requested:
@@ -346,7 +342,7 @@ def main():
         GT_ARMATURE_BY_TYPE.update(WRIST_PITCH=.005, WRIST_ROLL=.005)
         GT_DAMPING_BY_TYPE.update(WRIST_PITCH=.1, WRIST_ROLL=.1)
         GT_FRICTION_BY_TYPE.update(WRIST_PITCH=.05, WRIST_ROLL=.05)
-    GT_BIAS = args_cli.encoder_bias if args_cli.encoder_bias is not None else (0. if wrist_diagnostic else .05)
+    GT_BIAS = args_cli.encoder_bias if args_cli.encoder_bias is not None else (0. if wrist_diagnostic or t800pro else .05)
     if not torch.isfinite(torch.tensor(GT_BIAS)):
         raise ValueError("encoder_bias must be finite")
 
@@ -358,7 +354,10 @@ def main():
         return torch.tensor([table[joint_type(n)] for n in joint_order],
                             device=env.unwrapped.device).unsqueeze(0)
 
-    armature = by_joint_order(GT_ARMATURE_BY_TYPE)
+    if t800pro:
+        armature = torch.tensor([[motors[n]["armature"] for n in joint_order]], device=env.unwrapped.device)
+    else:
+        armature = by_joint_order(GT_ARMATURE_BY_TYPE)
     damping = by_joint_order(GT_DAMPING_BY_TYPE)
     friction = by_joint_order(GT_FRICTION_BY_TYPE)
 
@@ -393,7 +392,9 @@ def main():
     split_motion = None
     if args_cli.leg_sweep != "all":
         from s800_motion import split_leg_motion
-        split_motion = split_leg_motion(joint_order, args_cli.leg_sweep, args_cli.hip_pitch_hold, reversed_holder=args_cli.reversed_holder, knee_yaw_out=args_cli.knee_yaw_out)
+        split_motion = split_leg_motion(
+            joint_order, args_cli.leg_sweep, args_cli.hip_pitch_hold, reversed_holder=args_cli.reversed_holder,
+            knee_yaw_out=args_cli.knee_yaw_out, t800pro=t800pro, anti_phase=args_cli.anti_phase)
         selected = split_motion[2]
         print(f"[leg_sweep] {args_cli.leg_sweep}; excited={[joint_order[i] for i in selected]}")
     gt_vector = torch.cat([x.flatten() for x in (armature, damping, friction, bias, time_lag)])
@@ -484,11 +485,13 @@ def main():
                          torch.ones(len(joint_order), device=env.unwrapped.device), selected)
     checker = None
     planned_report = None
-    if args_cli.trajectory_profile == "clearance":
-        checker = LegClearance(project_root() / "assets_robot/engineai_S800/urdf/serial_s800_lock_wrist_torso.urdf",
-                               joint_order, base_height=env_cfg.scene.robot.init_state.pos[2])
+    if args_cli.trajectory_profile == "clearance" or (t800pro and args_cli.group in ("legs", "all")):
+        urdf = (env_cfg.scene.robot.spawn.asset_path if t800pro else
+                project_root() / "assets_robot/engineai_S800/urdf/serial_s800_lock_wrist_torso.urdf")
+        checker = LegClearance(urdf, joint_order, base_height=env_cfg.scene.robot.init_state.pos[2])
     if args_cli.trajectory_plan:
         plan = json.loads(args_cli.trajectory_plan.read_text())
+        validate_robot(plan, robot_name)
         if plan["joint_order"] != list(joint_order):
             raise ValueError("Trajectory plan joint order differs from environment")
         center = torch.tensor(plan["center_rad"], dtype=torch.float32)
@@ -497,7 +500,7 @@ def main():
             raise ValueError("Invalid trajectory plan dimensions")
         if not torch.isfinite(center).all() or not torch.isfinite(amplitude).all():
             raise ValueError("Nonfinite trajectory plan")
-    elif checker is not None:
+    elif args_cli.trajectory_profile == "clearance":
         center, amplitude, planned_report = choose_leg_motion(
             checker, wave.cpu().numpy(), center.numpy(), amplitude.numpy(), bias[0].cpu().numpy(),
             selected, args_cli.clearance_margin)
@@ -516,6 +519,8 @@ def main():
         commands = replay["des_dof_pos"].to(commands.device)
         center = replay["experiment"]["center_rad"].clone()
         amplitude = replay["experiment"]["signed_amplitude_rad"].clone()
+    if t800pro:
+        check_target_limits(commands, bias, articulation.data.joint_pos_limits[0, joint_ids], joint_order)
     fixture_joint_plan = None
     if fixture_spec is not None and args_cli.fixture_joint_check:
         fixture_joint_plan = fixture_joint_limit_violation(
@@ -527,8 +532,9 @@ def main():
     if checker is not None:
         # Check the final float32 commands too (including an explicit user plan).
         physical_targets = (commands + bias).cpu().numpy()
-        planned_report = checker.check(with_midpoints(physical_targets), margin=args_cli.clearance_margin + .03)
-        planned_report.update(planning_reserve_m=.03, midpoint_checks=True,
+        reserve = .03 if args_cli.trajectory_profile == "clearance" else 0.
+        planned_report = checker.check(with_midpoints(physical_targets), margin=args_cli.clearance_margin + reserve)
+        planned_report.update(planning_reserve_m=reserve, midpoint_checks=True,
                               continuous_collision_certificate=False)
         if not planned_report["passed"]:
             raise ValueError(f"Command trajectory failed clearance checks: {planned_report}")
@@ -549,6 +555,8 @@ def main():
                     signed_amplitude_rad=amplitude.cpu(), planned_clearance=planned_report,
                     fixture_joint_ranges=fixture_joint_plan, scale_factor=scale_factor)
     if split_motion is not None:
+        metadata["anti_phase"] = (args_cli.anti_phase if replay is None else
+                                  replay["experiment"].get("anti_phase", False))
         metadata["reversed_holder"] = args_cli.reversed_holder
         metadata["knee_yaw_out"] = args_cli.knee_yaw_out
         metadata["leg_sweep"] = args_cli.leg_sweep
@@ -671,9 +679,7 @@ def main():
     sleep(1)  # wait a bit for everything to settle
 
     (data_dir).mkdir(parents=True, exist_ok=True)
-    default_name = recording_name(args_cli.group, mode)
-    if split_motion is not None:
-        default_name = Path(default_name).stem + "_" + args_cli.leg_sweep + ".pt"
+    default_name = recording_name(args_cli.group, mode, args_cli.leg_sweep, anti_phase=metadata.get("anti_phase", False))
     if wrist_diagnostic:
         default_name = Path(default_name).stem + "_wrist26.pt"
     output = Path(args_cli.output) if args_cli.output else data_dir / default_name
@@ -698,7 +704,8 @@ def main():
                 if sidecar.exists():
                     sidecar.rename(archived.with_suffix(suffix))
         print(f"[archive] {archived}", flush=True)
-    plan = {"joint_order": list(joint_order), "center_rad": center.tolist(),
+    plan = {"robot_name": robot_name, "joint_order": list(joint_order), "center_rad": center.tolist(),
+            "anti_phase": metadata.get("anti_phase", False),
             "signed_amplitude_rad": amplitude.tolist(), "profile": args_cli.trajectory_profile,
             "planned_clearance": planned_report, "actual_clearance": actual_report,
             "fixture": fixture_summary,
@@ -787,7 +794,7 @@ def main():
     for i in range(n_joints, len(axes_flat)):
         axes_flat[i].set_visible(False)
 
-    fig.suptitle("S800 Chirp Trajectory — All Joints", fontsize=12)
+    fig.suptitle(f"{robot_label} Chirp Trajectory — All Joints", fontsize=12)
     plt.tight_layout()
 
     # ── Figure 2: applied torque & net torque (after friction) ──
@@ -814,9 +821,9 @@ def main():
     for i in range(n_joints, len(axes2_flat)):
         axes2_flat[i].set_visible(False)
 
-    fig2.suptitle("S800 Chirp — Applied Torque vs Net Torque (after friction)", fontsize=12)
+    fig2.suptitle(f"{robot_label} Chirp — Applied Torque vs Net Torque (after friction)", fontsize=12)
     if wrist_diagnostic:
-        fig2.suptitle("S800 26 DoF — PD request / computed / applied torque; URDF reference limits", fontsize=12)
+        fig2.suptitle(f"{robot_label} 26 DoF — PD request / computed / applied torque; URDF reference limits", fontsize=12)
     plt.tight_layout()
 
     # ── Figure 3: joint velocity ──
@@ -836,7 +843,7 @@ def main():
     for i in range(n_joints, len(axes3_flat)):
         axes3_flat[i].set_visible(False)
 
-    fig3.suptitle("S800 Chirp — Joint Velocity", fontsize=12)
+    fig3.suptitle(f"{robot_label} Chirp — Joint Velocity", fontsize=12)
     plt.tight_layout()
     if contact_force_norm is not None:
         fig4, ax4 = plt.subplots(figsize=(10, 4))
@@ -847,7 +854,7 @@ def main():
                     linewidth=.7, label="contact threshold")
         ax4.set_xlabel("Time [s]")
         ax4.set_ylabel("Contact force norm [N]")
-        ax4.set_title("S800 fixture contact force")
+        ax4.set_title(f"{robot_label} fixture contact force")
         ax4.grid(True)
         ax4.legend(fontsize=8)
         fig4.tight_layout()

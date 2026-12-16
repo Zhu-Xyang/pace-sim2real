@@ -1,4 +1,4 @@
-"""S800 excitation centers and signed amplitudes, both in radians."""
+"""S800 and T800 Pro excitation centers and signed amplitudes, both in radians."""
 
 import numpy as np
 import torch
@@ -41,12 +41,15 @@ def nominal_motion(joint_names, *, hold_arms_outward=False):
     return torch.tensor(center), torch.tensor(amplitude)
 
 
-def split_leg_motion(joint_names, mode, hip_pitch_hold=-0.8, *, reversed_holder=False, knee_yaw_out=False):
+def split_leg_motion(joint_names, mode, hip_pitch_hold=-0.8, *, reversed_holder=False, knee_yaw_out=False,
+                     t800pro=False, anti_phase=False):
     """Two separate recordings; distal amplitudes match the October scale x0.8 data.
 
     Hip lift is a static initial/hold pose, not an automatically validated entry path.
     """
     from experiment_utils import LEG_JOINT_TYPES
+    if anti_phase and (not t800pro or mode not in ("hip_pitch", "knee_pitch") or reversed_holder or knee_yaw_out):
+        raise ValueError("anti_phase requires a T800 Pro hip_pitch or knee_pitch sweep in the standard pose")
     pair_mode = mode if mode in LEG_JOINT_TYPES else None
     if mode not in ("hips", "knee_ankle", *LEG_JOINT_TYPES):
         raise ValueError("mode must be hips or knee_ankle")
@@ -121,6 +124,19 @@ def split_leg_motion(joint_names, mode, hip_pitch_hold=-0.8, *, reversed_holder=
         amplitudes = {kind: value if kind in excited else 0.
                       for kind, value in amplitudes.items()}
 
+    if t800pro:
+        # T800 Pro folded feet approach each other during pitch excitation.
+        # Keep the feet apart with mirrored yaw and hold yaw/roll using stand PD.
+        if mode == "hip_pitch":
+            centers["HIP_YAW"] = -.30
+        elif mode == "hip_yaw":
+            centers["HIP_ROLL"] = .40
+        elif mode == "hips":
+            centers["HIP_ROLL"] = .32
+        elif mode == "knee_pitch":
+            # Preserve at least .03 rad of travel below the 2.355 rad upper limit.
+            amplitudes["KNEE_PITCH"] = .40
+
     if reversed_holder:
         if mode not in ("hip_pitch", "knee_pitch"):
             raise ValueError("reversed_holder requires hip_pitch or knee_pitch")
@@ -140,7 +156,7 @@ def split_leg_motion(joint_names, mode, hip_pitch_hold=-0.8, *, reversed_holder=
         if mode != "knee_pitch" or reversed_holder:
             raise ValueError("knee_yaw_out requires knee_pitch without reversed_holder")
         # Hanging preview: mirrored yaw holds, synchronous positive knee flexion.
-        centers.update(HIP_PITCH=0., HIP_ROLL=.15, HIP_YAW=-1.42,
+        centers.update(HIP_PITCH=0., HIP_ROLL=.15, HIP_YAW=-1.38 if t800pro else -1.42,
                        KNEE_PITCH=.75, ANKLE_PITCH=0., ANKLE_ROLL=0.)
         amplitudes = {kind: 0. for kind in amplitudes}
         amplitudes["KNEE_PITCH"] = .50  # both knees [0.25, 1.25] rad
@@ -151,7 +167,9 @@ def split_leg_motion(joint_names, mode, hip_pitch_hold=-0.8, *, reversed_holder=
         kind = name[4:-2] if name.endswith(("_L", "_R")) else name[4:]
         sign = -1 if name.endswith("_R") and kind in mirrored else 1
         center.append(sign * centers[kind])
-        amplitude.append(sign * amplitudes[kind])
+        # Invert only the oscillation, never the knee's positive flexion center.
+        direction = -1 if anti_phase and name.endswith("_R") and kind in excited else sign
+        amplitude.append(direction * amplitudes[kind])
         if kind in excited:
             selected.append(i)
     if len(selected) != (2 if pair_mode else 6):
