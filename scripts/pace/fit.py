@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from experiment_utils import (build_joint_groups, select_groups, recording_name, configure_delay,
                               actuator_metadata, validate_recording, freeze_unfitted_truth,
-                              expand_fit_bounds, select_leg_sweep)
+                              expand_fit_bounds, select_leg_sweep, configure_s800_multirate, multirate_metadata)
 
 from isaaclab.app import AppLauncher
 
@@ -34,6 +34,10 @@ parser.add_argument("--allow_partial_recording", action="store_true",
                     help="显式允许标记为 partial_diagnostic 的中止记录，仅用于诊断拟合。")
 parser.add_argument("--delay_mode", choices=("command", "torque"), default=None,
                     help="默认跟随录制元数据；分组新实验默认 command。")
+parser.add_argument("--s800_multirate", action="store_true",
+                    help="S800 real split legs: 1 kHz physics, 500 Hz PD, 200 Hz samples. --fix_delay in ms.")
+parser.add_argument("--input_delay_step_ms", type=int, choices=(1, 5),
+                    help="Delay units of --warm_start / --evaluate_params (5 for legacy S800, 1 for multirate).")
 parser.add_argument("--preserve_unfitted_prior", action="store_true", help="容纳未拟合关节的 warm_start 值，避免被搜索边界截断。")
 parser.add_argument("--evaluate_params", type=Path, help="仅重放给定完整物理参数一次，不运行优化。")
 parser.add_argument("--fix_bias", type=float, default=None, help="固定所选拟合关节的编码器 bias（rad），从优化维度中移除。")
@@ -73,6 +77,17 @@ parser.add_argument("--allow_fixture_contact", action="store_true",
 AppLauncher.add_app_launcher_args(parser)
 # parse the arguments
 args_cli = parser.parse_args()
+if args_cli.s800_multirate:
+    if (args_cli.task != "Isaac-Pace-S800-v0" or args_cli.leg_sweep == "all"
+            or args_cli.delay_mode == "command" or args_cli.wrist_hold):
+        parser.error("--s800_multirate requires S800 split-leg torque replay")
+    if (args_cli.warm_start or args_cli.evaluate_params) and not args_cli.input_delay_step_ms:
+        parser.error("Specify --input_delay_step_ms for input parameter vectors")
+    if args_cli.evaluate_params and args_cli.fix_delay is not None:
+        parser.error("Exact evaluation uses the delay in the supplied vector")
+    args_cli.delay_mode = "torque"
+elif args_cli.input_delay_step_ms:
+    parser.error("--input_delay_step_ms requires --s800_multirate")
 if not math.isfinite(args_cli.bounds_scale) or args_cli.bounds_scale < 1:
     parser.error("--bounds_scale 必须是 >=1 的有限数")
 if args_cli.floor_test and args_cli.bounds_scale != 1:
@@ -188,7 +203,10 @@ def main():
     configure_delay(env_cfg, mode)
     if "self_collisions" in data.get("experiment", {}):
         env_cfg.scene.robot.spawn.articulation_props.enabled_self_collisions = data["experiment"]["self_collisions"]
-    if env_cfg.decimation != 1:
+    if args_cli.s800_multirate:
+        configure_s800_multirate(env_cfg, data, mode)
+        print("[multirate]", multirate_metadata(), flush=True)
+    elif env_cfg.decimation != 1:
         raise ValueError("PACE replay requires decimation=1")
     # create environment
     env = gym.make(args_cli.task, cfg=env_cfg)
@@ -215,6 +233,7 @@ def main():
     log_dir = args_cli.log_dir or project_root() / "logs" / "pace" / log_name
     validate_recording(data, joint_order, selected,
                        actuator_metadata(env, env_cfg, sim_joint_ids, mode),
+                       s800_multirate=args_cli.s800_multirate,
                        allow_real_delay_override=args_cli.delay_mode is not None,
                        allow_fixture_contact=args_cli.allow_fixture_contact)
     print(f"[experiment] {data_file}, group={group_label}, delay={mode}, loss joints={len(selected)}")
@@ -225,7 +244,7 @@ def main():
     initial_dof_pos = measured_dof_pos[0, :].unsqueeze(0).repeat(env.unwrapped.num_envs, 1)
 
     time_steps = time_data.shape[0]
-    sim_dt = env.unwrapped.sim.cfg.dt
+    sim_dt = env.unwrapped.step_dt
 
     # ── 一致性检查（floor test）：把 bounds 收缩到真值本身 ──────────────────
     # 采集和拟合若在时间对齐 / 零偏 / 延时 / 初始状态上完全一致，把真值原样放进去，
@@ -279,6 +298,9 @@ def main():
                 raise SystemExit(f"[group] {ws_path} 下没找到 mean_*.pt")
             ws_path = cands[-1]
         warm_start = torch.load(ws_path, map_location="cpu")
+        if args_cli.s800_multirate:
+            warm_start = warm_start.flatten().clone()
+            warm_start[-1] *= args_cli.input_delay_step_ms
         print(f"[group] warm_start = {ws_path}（{warm_start.numel()} 个参数）")
 
     if args_cli.wrist_hold and not args_cli.warm_start:
@@ -319,7 +341,9 @@ def main():
             raise ValueError("fix_delay outside parameter bounds")
         if delay > min(a.max_delay for a in env_cfg.scene.robot.actuators.values()):
             raise ValueError("fix_delay exceeds actuator buffer")
-        bounds_params[-1] = torch.tensor([delay - 1e-6, delay + 1e-6], device=bounds_params.device)
+        # A nonzero width is required by z_ref even though the axis is frozen.
+        pad = 1e-3 if args_cli.s800_multirate else 1e-6
+        bounds_params[-1] = torch.tensor([delay - pad, delay + pad], device=bounds_params.device)
         if warm_start is not None:
             warm_start[-1] = delay
         args_cli.opt_delay = False
@@ -338,6 +362,9 @@ def main():
                    "sigma": env_cfg.sim2real.cmaes.sigma if args_cli.sigma is None else args_cli.sigma,
                    "usd_path": getattr(env_cfg.scene.robot.spawn, "usd_path", None)}
 
+    if args_cli.s800_multirate:
+        data["fit"]["timing"] = multirate_metadata()
+        data["fit"]["input_delay_step_ms"] = args_cli.input_delay_step_ms
     opt = CMAESOptimizer(
         bounds=bounds_params,
         groups=groups,
@@ -366,6 +393,10 @@ def main():
         evaluation_params = torch.load(args_cli.evaluate_params, map_location=env.unwrapped.device, weights_only=True).flatten()
         if evaluation_params.numel() != bounds_params.shape[0] or not torch.isfinite(evaluation_params).all():
             raise ValueError("Invalid evaluation parameter vector")
+        if args_cli.s800_multirate:
+            evaluation_params[-1] *= args_cli.input_delay_step_ms
+            if not 0 <= evaluation_params[-1] <= original_bounds[-1, 1]:
+                raise ValueError("Evaluation delay outside the 0..50 ms window")
         opt.sim_params[:] = evaluation_params.unsqueeze(0)
         print(f"[evaluation] Exact parameter replay: {args_cli.evaluate_params}; no optimization")
 
@@ -387,6 +418,11 @@ def main():
             if counter % 400 == 0:
                 print(f"[INFO]: Step {counter * sim_dt:.1f} / {time_data[-1]:.1f} seconds ({counter / time_steps * 100:.1f} %)")
             if counter >= time_steps:
+                if args_cli.s800_multirate:
+                    drive = articulation.actuators["joints"]
+                    if (drive.physics_ticks, drive.pd_ticks) != (5*time_steps, (5*time_steps+1)//2):
+                        raise RuntimeError("Inconsistent multirate clock")
+                    print(f"[multirate] physics={drive.physics_ticks} PD={drive.pd_ticks} samples={counter}")
                 print("[INFO]: Reached the end of the trajectory, exiting.")
                 counter = 0
                 if args_cli.evaluate_params:

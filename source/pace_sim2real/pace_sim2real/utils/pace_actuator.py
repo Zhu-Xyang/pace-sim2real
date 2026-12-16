@@ -66,6 +66,40 @@ class PaceDCMotor(DCMotor):
         return control_action_sim
 
 
+class PaceDCMotor500Hz(PaceDCMotor):
+    """Synchronous offline replay only: 2 ms PD ticks, 1 ms torque history.
+
+    Physics tick 0 samples the first command. The PD clock runs across command
+    boundaries, so a target arriving at 5 ms first affects PD at 6 ms.
+    """
+
+    def __init__(self, cfg, *args, **kwargs):
+        super().__init__(cfg, *args, **kwargs)
+        self.reset()
+
+    def reset(self, env_ids=None):
+        super().reset(env_ids)
+        if env_ids is not None and not isinstance(env_ids, slice) and len(env_ids) != self._num_envs:
+            raise ValueError("500 Hz replay requires synchronized full-batch resets")
+        self.physics_ticks = 0
+        self.pd_ticks = 0
+        self._held_effort = None
+
+    def compute(self, control_action, joint_pos, joint_vel):
+        if self.physics_ticks % 2 == 0:
+            action = DCMotor.compute(self, control_action, joint_pos - self.encoder_bias, joint_vel)
+            self._held_effort = action.joint_efforts
+            self.pd_ticks += 1
+        self.physics_ticks += 1
+        # Delay the held, clipped effort, not the PD input or the previous
+        # delayed output. Odd millisecond delays are representable here.
+        control_action.joint_positions = None
+        control_action.joint_velocities = None
+        self.applied_effort = self.torques_delay_buffer.compute(self._held_effort)
+        control_action.joint_efforts = self.applied_effort
+        return control_action
+
+
 class PaceDCMotorCmdDelay(PaceDCMotor):
     """Delay reference commands before PD; feedback and velocity limits use current state."""
 
