@@ -2,7 +2,10 @@
 import unittest
 import numpy as np
 
-from hip_roll_fim import attribution, conditional
+if not __package__:
+    import _bootstrap  # noqa: F401
+
+from experiments.hip_roll.hip_roll_fim import attribution, conditional
 
 
 class TestInformation(unittest.TestCase):

@@ -94,12 +94,12 @@ def configure_delay(env_cfg, mode):
 
 def configure_s800_multirate(cfg, recording, mode):
     """Use 1 ms steps while retaining the 5 ms command/measurement grid."""
-    from pace_sim2real.utils.pace_actuator import PaceDCMotor500Hz
+    from pace_sim2real.utils.pace_actuator import PaceDCMotor500Hz, PaceDCMotor500HzCmdDelay
 
     record = recording.get("experiment", {})
     if (record.get("runtime_simulation") is not False or "gt" in recording
-            or mode != "torque" or record.get("physics_dt") != .005 or record.get("decimation") != 1):
-        raise ValueError("Multirate replay requires real 200 Hz data and torque delay")
+            or mode not in ("torque", "command") or record.get("physics_dt") != .005 or record.get("decimation") != 1):
+        raise ValueError("Multirate replay requires real 200 Hz data and torque or command delay")
     cfg.sim.dt = .001
     cfg.decimation = 5
     cfg.sim.render_interval = 5
@@ -108,13 +108,13 @@ def configure_s800_multirate(cfg, recording, mode):
     cfg.sim2real.bounds_params = cfg.sim2real.bounds_params.clone()
     cfg.sim2real.bounds_params[-1] *= 5  # preserve 0..50 ms physical search window
     for actuator in cfg.scene.robot.actuators.values():
-        actuator.class_type = PaceDCMotor500Hz
+        actuator.class_type = PaceDCMotor500HzCmdDelay if mode == "command" else PaceDCMotor500Hz
         actuator.max_delay *= 5
 
 
-def multirate_metadata():
+def multirate_metadata(mode="torque"):
     return dict(physics_dt=.001, pd_dt=.002, sample_dt=.005, decimation=5,
-                delay_step_ms=1, pd_phase_ms=0, target_hold="zero_order", delay_mode="torque")
+                delay_step_ms=1, pd_phase_ms=0, target_hold="zero_order", delay_mode=mode)
 
 
 def group_chirp(dt, duration, rest, ramp, f0, f1, center, amplitude, selected):
@@ -200,9 +200,10 @@ def validate_recording(data, joint_order, selected, current, *, allow_fixture_co
     if s800_multirate and (
         recorded.get("runtime_simulation") is not False or "gt" in data
         or (recorded.get("physics_dt"), recorded.get("decimation")) != (.005, 1)
-        or (current["physics_dt"], current["decimation"], current["delay_mode"]) != (.001, 5, "torque")
+        or (current["physics_dt"], current["decimation"]) != (.001, 5)
+        or current["delay_mode"] not in ("torque", "command")
     ):
-        raise ValueError("Expected 5 ms real samples and five 1 ms torque replay steps")
+        raise ValueError("Expected 5 ms real samples and five 1 ms replay steps with torque or command delay")
     for key in ("delay_mode", "physics_dt", "decimation", "self_collisions", "asset"):
         if s800_multirate and key in ("physics_dt", "decimation"):
             continue  # the two grids and sample timestamps were checked above

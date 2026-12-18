@@ -67,11 +67,12 @@ class PaceDCMotor(DCMotor):
 
 
 class PaceDCMotor500Hz(PaceDCMotor):
-    """Synchronous offline replay only: 2 ms PD ticks, 1 ms torque history.
+    """Synchronous offline replay only: 2 ms PD ticks, 1 ms delay history.
 
     Physics tick 0 samples the first command. The PD clock runs across command
     boundaries, so a target arriving at 5 ms first affects PD at 6 ms.
     """
+    delay_mode = "torque"
 
     def __init__(self, cfg, *args, **kwargs):
         super().__init__(cfg, *args, **kwargs)
@@ -86,18 +87,33 @@ class PaceDCMotor500Hz(PaceDCMotor):
         self._held_effort = None
 
     def compute(self, control_action, joint_pos, joint_vel):
+        # Use the single buffer managed by PaceDCMotor.reset/update_time_lags
+        # on exactly one side of the PD loop. Sample commands even on non-PD ticks.
+        delay = self.torques_delay_buffer
+        if self.delay_mode == "command":
+            command = torch.cat((control_action.joint_positions, control_action.joint_velocities,
+                                 control_action.joint_efforts), dim=-1)
+            (control_action.joint_positions, control_action.joint_velocities,
+             control_action.joint_efforts) = delay.compute(command).chunk(3, dim=-1)
         if self.physics_ticks % 2 == 0:
             action = DCMotor.compute(self, control_action, joint_pos - self.encoder_bias, joint_vel)
             self._held_effort = action.joint_efforts
             self.pd_ticks += 1
         self.physics_ticks += 1
-        # Delay the held, clipped effort, not the PD input or the previous
-        # delayed output. Odd millisecond delays are representable here.
+        # In command mode the current feedback and velocity limit are applied
+        # immediately. In torque mode delay the held, clipped effort instead.
         control_action.joint_positions = None
         control_action.joint_velocities = None
-        self.applied_effort = self.torques_delay_buffer.compute(self._held_effort)
+        self.applied_effort = (delay.compute(self._held_effort) if self.delay_mode == "torque"
+                               else self._held_effort)
         control_action.joint_efforts = self.applied_effort
         return control_action
+
+
+class PaceDCMotor500HzCmdDelay(PaceDCMotor500Hz):
+    """Delay the command at 1 kHz before sampling it with the 500 Hz PD loop."""
+
+    delay_mode = "command"
 
 
 class PaceDCMotorCmdDelay(PaceDCMotor):

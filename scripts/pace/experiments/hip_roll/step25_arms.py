@@ -1,13 +1,15 @@
 """S800 upper-limb delay comparison. The fourth recording is validation only."""
-from pathlib import Path
 import hashlib
 import math
 
 import torch
 
+if not __package__:
+    import _bootstrap  # noqa: F401
+
+from experiments.hip_roll import ROOT
 from wrist_diagnostic import configure, WRISTS
 
-ROOT = Path(__file__).resolve().parents[2]
 PRIOR = ROOT / "data/priors/arms_wrist26_unfitted_xml.pt"
 SOURCES = {
     "scale20": "1793955352628295479_3311_arm_scale_20",

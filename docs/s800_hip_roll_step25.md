@@ -46,7 +46,7 @@ tail -n 20 logs/pace/step25_hip_1000_20261215/run.log
 
 在 scripts/pace/fit.py 中显式传入 `--s800_multirate` 启用同一套时序。当前适配范围为 S800 的 22 自由度真机分腿录制。旧命令默认保持原语义，避免改变历史仿真真值实验。新模式下 `--fix_delay 10` 表示 10 ms。加载旧向量时使用 `--input_delay_step_ms 5`，加载新模式向量时使用 `--input_delay_step_ms 1`。输入向量的延迟与命令行固定延迟单位分开处理。记录元数据仍描述采集，拟合时序写在 config.pt 的 fit.timing。
 
-本次后台实验使用独立的批量入口 scripts/pace/hip_roll_step25.py，共用单组的物理执行器、参数写入、初值、增益和目标函数。入口不接受低 Kd 数据。正式运行使用 --population 256 --iterations 1000，输出目录必须是新目录。
+本次后台实验使用独立的批量入口 scripts/pace/experiments/hip_roll/hip_roll_step25.py，共用单组的物理执行器、参数写入、初值、增益和目标函数。入口不接受低 Kd 数据。正式运行使用 --population 256 --iterations 1000，输出目录必须是新目录。
 
 
 ## 第二批双臂实验

@@ -78,14 +78,13 @@ AppLauncher.add_app_launcher_args(parser)
 # parse the arguments
 args_cli = parser.parse_args()
 if args_cli.s800_multirate:
-    if (args_cli.task != "Isaac-Pace-S800-v0" or args_cli.leg_sweep == "all"
-            or args_cli.delay_mode == "command" or args_cli.wrist_hold):
-        parser.error("--s800_multirate requires S800 split-leg torque replay")
+    if args_cli.task != "Isaac-Pace-S800-v0" or args_cli.leg_sweep == "all" or args_cli.wrist_hold:
+        parser.error("--s800_multirate requires S800 split-leg replay")
     if (args_cli.warm_start or args_cli.evaluate_params) and not args_cli.input_delay_step_ms:
         parser.error("Specify --input_delay_step_ms for input parameter vectors")
     if args_cli.evaluate_params and args_cli.fix_delay is not None:
         parser.error("Exact evaluation uses the delay in the supplied vector")
-    args_cli.delay_mode = "torque"
+    args_cli.delay_mode = args_cli.delay_mode or "torque"
 elif args_cli.input_delay_step_ms:
     parser.error("--input_delay_step_ms requires --s800_multirate")
 if not math.isfinite(args_cli.bounds_scale) or args_cli.bounds_scale < 1:
@@ -205,7 +204,7 @@ def main():
         env_cfg.scene.robot.spawn.articulation_props.enabled_self_collisions = data["experiment"]["self_collisions"]
     if args_cli.s800_multirate:
         configure_s800_multirate(env_cfg, data, mode)
-        print("[multirate]", multirate_metadata(), flush=True)
+        print("[multirate]", multirate_metadata(mode), flush=True)
     elif env_cfg.decimation != 1:
         raise ValueError("PACE replay requires decimation=1")
     # create environment
@@ -363,7 +362,7 @@ def main():
                    "usd_path": getattr(env_cfg.scene.robot.spawn, "usd_path", None)}
 
     if args_cli.s800_multirate:
-        data["fit"]["timing"] = multirate_metadata()
+        data["fit"]["timing"] = multirate_metadata(mode)
         data["fit"]["input_delay_step_ms"] = args_cli.input_delay_step_ms
     opt = CMAESOptimizer(
         bounds=bounds_params,

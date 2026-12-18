@@ -5,20 +5,22 @@ import sys
 from types import SimpleNamespace
 import unittest
 from tempfile import TemporaryDirectory
-import queue_step25_arms as queue
 from unittest.mock import patch
 
 import torch
 
-from experiment_utils import validate_recording
-from hip_roll_step25 import params_for_case
+from experiment_utils import multirate_metadata, validate_recording
+from experiments.hip_roll import queue_step25_arms as queue
+from experiments.hip_roll.hip_roll_step25 import params_for_case
 
 
-def load_drive():
+def load_drive(mode="torque"):
     """Isolate PACE's clock from Isaac's DC motor model using a unit-gain motor."""
     class Motor:
         def compute(self, action, joint_pos, joint_vel):
-            action.joint_efforts = action.joint_positions - joint_pos
+            action.joint_efforts = (action.joint_positions - joint_pos
+                                    + getattr(action, "joint_velocities", 0) - joint_vel
+                                    + getattr(action, "joint_efforts", 0))
             return action
 
         def reset(self, env_ids):
@@ -33,7 +35,7 @@ def load_drive():
         'isaaclab.utils': SimpleNamespace(DelayBuffer=object),
     }):
         spec.loader.exec_module(module)
-    return module.PaceDCMotor500Hz
+    return module.PaceDCMotor500HzCmdDelay if mode == "command" else module.PaceDCMotor500Hz
 
 
 class History:
@@ -49,6 +51,35 @@ class History:
 
 
 class MultirateTests(unittest.TestCase):
+    def test_command_mode_delays_inputs_only_and_restarts_with_recorded_history(self):
+        def replay(mode, lag, start, end):
+            cls = load_drive(mode)
+            drive = cls.__new__(cls)
+            drive.encoder_bias = 0.5
+            drive.torques_delay_buffer = History(lag)
+            self.assertEqual(drive.delay_mode, mode)
+            for _ in range(2):
+                drive.reset()
+                values = []
+                for t in range(start, end):
+                    u = torch.tensor([[float(t//5)]])
+                    action = SimpleNamespace(joint_positions=100*u, joint_velocities=10*u, joint_efforts=u)
+                    effort = drive.compute(action, t, 2*t).joint_efforts.item()
+                    values.append(effort)
+                    if mode == "command":
+                        pd_tick = t - t%2
+                        target_tick = max(start, pd_tick-lag)
+                        self.assertEqual(effort, 111*(target_tick//5) - 3*pd_tick + .5)
+                self.assertEqual((drive.physics_ticks, drive.pd_ticks), (end-start, (end-start+1)//2))
+            return values
+
+        self.assertEqual(replay("command", 0, 0, 50), replay("torque", 0, 0, 50))
+        self.assertNotEqual(replay("command", 10, 0, 50), replay("torque", 10, 0, 50))
+        for lag in (1, 9, 10, 15):
+            warm = lag + lag%2
+            self.assertEqual(replay("command", lag, 0, 50)[30:],
+                             replay("command", lag, 30-warm, 50)[warm:])
+
     def test_hold_and_delay(self):
         cls = load_drive()
         for lag in (0, 10, 15):
@@ -84,6 +115,13 @@ class MultirateTests(unittest.TestCase):
         def check(**options):
             validate_recording(data, ['hip'], [0], now, allow_real_delay_override=True, **options)
         check(s800_multirate=True)
+        self.assertEqual(multirate_metadata()['delay_mode'], 'torque')
+        now.update(multirate_metadata("command"))
+        check(s800_multirate=True)
+        now['delay_mode'] = 'both'
+        with self.assertRaises(ValueError):
+            check(s800_multirate=True)
+        now['delay_mode'] = 'torque'
         with self.assertRaises(ValueError):
             check()
         rec['runtime_simulation'] = True

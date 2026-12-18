@@ -11,7 +11,11 @@ import sys
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2]
+if not __package__:
+    import _bootstrap  # noqa: F401
+
+from experiments.hip_roll import ROOT
+
 OUT = ROOT / 'docs/reports/s800_real/hip_roll_fim_20261215'
 PREV = OUT.with_name('hip_roll_cross_pd_20261215')
 GROUPS = ('high_kp', 'low_kp', 'high_kd')

@@ -6,6 +6,8 @@
 PACE is a framework for **sim-to-real transfer of diverse robotic systems**, combining data-driven system identification with evolutionary optimization.
 It enables accurate actuator modeling and robust adaptation between simulation to reality by explicitly learning physically meaningful dynamics parameters.
 
+**S800 / T800 系统辨识** · [实验 README 与后续计划](docs/sysid/README.md) · [Step 5 多关节进度](docs/sysid/README.md#step5) · [Hip Roll 参数与回放数据](docs/sysid/hip_roll_results.csv)
+
 ---
 
 ## 🤖🐾 What is PACE?
@@ -97,6 +99,8 @@ xxx.usda # path to usd file
 ### 2. Collect excitation data
 
 S800 的腿／躯干／双臂分组实验见 [分组扫频与辨识指南](docs/s800_single_part.md)。
+
+S800 真机数据的多时间尺度拟合统一使用 [fit_spi.py](scripts/pace/fit_spi.py)。[PACE + SPI 使用指南](docs/s800_spi.md) 包含腿部、手臂、指定关节和独立验证的示例。
 该流程分别采集三组数据，仅优化并评价本组，默认使用参考指令延时；与下方全身基线区分。
 
 (Alternatively, place your own real-world data in `data/`)

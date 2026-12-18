@@ -10,7 +10,12 @@ from types import SimpleNamespace
 
 import torch
 
-REPORTS = Path(__file__).resolve().parents[2] / "docs/reports/s800_real"
+if not __package__:
+    import _bootstrap  # noqa: F401
+
+from experiments.hip_roll import ROOT
+
+REPORTS = ROOT / "docs/reports/s800_real"
 OUT = REPORTS / "hip_roll_fim_20261215"
 SOURCES = {
     "high_kp": "26_11_28_10-24-19",
