@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 import torch
 
-from experiment_utils import validate_recording
+from experiment_utils import (validate_recording, configure_recording_clock, configure_s800_multirate,
+                              multirate_metadata, sdk_robot_name, single_rate_metadata, convert_delay_units)
 from hip_roll_step25 import params_for_case
 
 
@@ -75,6 +76,56 @@ class MultirateTests(unittest.TestCase):
             self.assertTrue(torch.all(bounds[:, 0] < bounds[:, 1]))
             self.assertTrue(torch.all(bounds[1:8:2, 1] >= 4))
             self.assertEqual(p[-1], 5)
+
+    def test_effective_delay_conversion(self):
+        for raw, source_ms in ((2.1, 5), (9.8, 1), (5., 2)):
+            params = torch.tensor([.25, raw])
+            actual = convert_delay_units(params, source_ms, 2)
+            torch.testing.assert_close(actual, torch.tensor([.25, 5.]))
+            self.assertEqual(params[-1], torch.tensor(raw))
+        with self.assertRaisesRegex(ValueError, "15 ms"):
+            convert_delay_units(torch.tensor([15.]), 1, 2)
+
+    def test_new_and_legacy_clocks(self):
+        for dt, steps in ((.002, 2), (.005, 5)):
+            drive = SimpleNamespace()
+            cfg = SimpleNamespace(sim=SimpleNamespace(dt=.002),
+                sim2real=SimpleNamespace(bounds_params=torch.zeros(9,2)),
+                scene=SimpleNamespace(robot=SimpleNamespace(actuators={'joints': drive})))
+            rec = dict(physics_dt=dt, decimation=1, runtime_simulation=False, delay_mode='torque')
+            data = dict(time=torch.arange(11)*dt, experiment=rec, dof_pos=torch.zeros(11,1),
+                        des_dof_pos=torch.zeros(11,1))
+            configure_recording_clock(cfg, rec)
+            self.assertEqual((cfg.sim.dt, cfg.decimation, drive.max_delay), (dt, 1, 50//steps))
+            self.assertEqual(cfg.sim2real.bounds_params[-1,1], 50//steps)
+            if dt == .002:
+                for robot in ("t800pro_sim", "s800_sim"):
+                    for mode in ("command", "torque"):
+                        rec.update(robot_name=robot, delay_mode=mode)
+                        meta = single_rate_metadata(cfg.sim.dt, mode)
+                        self.assertEqual((meta["pd_dt"], meta["sample_dt"], meta["delay_step_ms"]), (.002, .002, 2))
+                        validate_recording(data, ['hip'], [0], meta)
+                        with self.assertRaisesRegex(ValueError, 'legacy'):
+                            configure_s800_multirate(cfg, data, mode)
+                        with self.assertRaises(ValueError):
+                            validate_recording(data, ['hip'], [0], dict(meta, physics_dt=.001, decimation=2),
+                                               s800_multirate=True)
+                with self.assertRaises(ValueError):
+                    configure_recording_clock(cfg, dict(rec, sample_dt=.005))
+                continue
+            with patch.dict(sys.modules, {'pace_sim2real.utils.pace_actuator': SimpleNamespace(PaceDCMotor500Hz=object)}):
+                configure_s800_multirate(cfg, data, 'torque')
+            self.assertEqual((cfg.sim.dt, cfg.decimation, drive.max_delay), (.001, steps, 50))
+            self.assertEqual(cfg.sim2real.bounds_params[-1,1], 50)
+            current = multirate_metadata()
+            validate_recording(data, ['hip'], [0], current, s800_multirate=True)
+            current['decimation'] = 7-steps
+            with self.assertRaises(ValueError):
+                validate_recording(data, ['hip'], [0], current, s800_multirate=True)
+        self.assertEqual(sdk_robot_name({'sample_dt':.005}), 's800_sim')
+        self.assertEqual(sdk_robot_name({'robot':'t800pro','sample_dt':.002}), 't800pro_sim')
+        with self.assertRaises(ValueError):
+            sdk_robot_name({'sample_dt':.002})
 
     def test_recording_clock_guard(self):
         rec = dict(physics_dt=.005, decimation=1, runtime_simulation=False, delay_mode='command')

@@ -18,6 +18,38 @@ BODY = (*range(12), *range(13, 18), *range(27, 32))
 WRISTS = (18, 19, 32, 33)
 
 
+def remove_palms_and_fingers(model):
+    """22-DoF only. Keep both wrist frames fixed and preserve wrist pitch inertia.
+
+    The SDK represents the palm as the wrist-roll body. It does not split out
+    the bare mounting plate. Approximate it as a fixed frame with no payload.
+    """
+    for side in ("L", "R"):
+        palm = f"LINK_WRIST_ROLL_{side}"
+        root = model.find(f"link[@name='{palm}']")
+        wrist = model.find(f"joint/child[@link='{palm}']/..")
+        if root is None or wrist is None or wrist.get("type") != "fixed":
+            raise ValueError(f"Expected fixed wrist frame {palm}")
+        fingers = []
+        pending = [palm]
+        while pending:
+            parent = pending.pop()
+            for joint in model.findall(f"joint/parent[@link='{parent}']/.."):
+                child = joint.find("child").get("link")
+                if joint.get("type") != "fixed" or not child.startswith(("LINK_THUMB_", "LINK_INDEX_", "LINK_MIDDLE_")):
+                    raise ValueError(f"Unexpected hand descendant {child}")
+                fingers.append((joint, model.find(f"link[@name='{child}']")))
+                pending.append(child)
+        if len(fingers) != 7:
+            raise ValueError(f"Expected seven finger joints under {palm}")
+        for joint, link in fingers:
+            model.remove(joint)
+            model.remove(link)
+        for node in list(root):
+            if node.tag in ("visual", "collision", "inertial"):
+                root.remove(node)
+
+
 def prepare(source=DEFAULT_SOURCE, stand_file=DEFAULT_STAND, output=OUTPUT):
     robot = ET.parse(source / "urdf/serial_t800pro.urdf").getroot()
     moving = [j for j in robot.findall("joint") if j.get("type") != "fixed"]
@@ -71,6 +103,12 @@ def prepare(source=DEFAULT_SOURCE, stand_file=DEFAULT_STAND, output=OUTPUT):
         ET.ElementTree(model).write(target, encoding="utf-8", xml_declaration=True)
         mass = sum(float(m.get("value")) for m in model.findall("link/inertial/mass"))
         print(f"{target}: {len(active)} DoF, {mass:.7f} kg, {len(copied)} meshes")
+        if indices == BODY:
+            remove_palms_and_fingers(model)
+            bare = target.with_name("serial_t800pro_pace_22dof_no_hands.urdf")
+            ET.ElementTree(model).write(bare, encoding="utf-8", xml_declaration=True)
+            bare_mass = sum(float(m.get("value")) for m in model.findall("link/inertial/mass"))
+            print(f"{bare}: {len(active)} DoF, {bare_mass:.7f} kg, removed {(mass-bare_mass)/2:.7f} kg/side")
     (output / "motors.json").write_text(json.dumps(motors, indent=2) + "\n")
 
 

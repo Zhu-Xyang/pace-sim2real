@@ -41,13 +41,31 @@ def nominal_motion(joint_names, *, hold_arms_outward=False):
     return torch.tensor(center), torch.tensor(amplitude)
 
 
+def apply_t800pro_elbows(joint_names, selected, center, amplitude, scale=1.):
+    """Rest at pd_stand zero or excite flexion only, without targeting hyperextension."""
+    for i, name in enumerate(joint_names):
+        if name[4:-2] == "ELBOW_PITCH":
+            swing = .45 * scale if i in selected else 0.
+            center[i], amplitude[i] = -swing, swing
+
+
+def hold_standing_legs(joint_names, center, amplitude):
+    """T800 Pro pd_stand sets all twelve leg targets to zero during arm sweeps."""
+    from experiment_utils import select_leg_sweep
+    legs = select_leg_sweep(joint_names, "all")
+    center[legs] = 0.
+    amplitude[legs] = 0.
+
+
 def split_leg_motion(joint_names, mode, hip_pitch_hold=-0.8, *, reversed_holder=False, knee_yaw_out=False,
-                     t800pro=False, anti_phase=False):
+                     t800pro=False, anti_phase=None):
     """Two separate recordings; distal amplitudes match the October scale x0.8 data.
 
     Hip lift is a static initial/hold pose, not an automatically validated entry path.
     """
-    from experiment_utils import LEG_JOINT_TYPES
+    from experiment_utils import LEG_JOINT_TYPES, default_anti_phase
+    if anti_phase is None:
+        anti_phase = default_anti_phase(t800pro, mode) and not reversed_holder
     if anti_phase and (not t800pro or mode not in ("hip_pitch", "knee_pitch") or reversed_holder or knee_yaw_out):
         raise ValueError("anti_phase requires a T800 Pro hip_pitch or knee_pitch sweep in the standard pose")
     pair_mode = mode if mode in LEG_JOINT_TYPES else None
@@ -125,12 +143,15 @@ def split_leg_motion(joint_names, mode, hip_pitch_hold=-0.8, *, reversed_holder=
                       for kind, value in amplitudes.items()}
 
     if t800pro:
+        centers["ELBOW_PITCH"] = 0.
         # T800 Pro folded feet approach each other during pitch excitation.
         # Keep the feet apart with mirrored yaw and hold yaw/roll using stand PD.
         if mode == "hip_pitch":
             centers["HIP_YAW"] = -.30
         elif mode == "hip_yaw":
-            centers["HIP_ROLL"] = .40
+            # Match the S800 80% yaw amplitude without scaling the stance or other sweeps.
+            centers["HIP_ROLL"] = .35
+            amplitudes["HIP_YAW"] = .56
         elif mode == "hips":
             centers["HIP_ROLL"] = .32
         elif mode == "knee_pitch":

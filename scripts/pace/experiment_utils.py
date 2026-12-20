@@ -65,8 +65,17 @@ def select_groups(group, joint_order):
     return names, indices
 
 
-def recording_name(group, delay_mode, leg_sweep="all", *, anti_phase=False):
+def default_anti_phase(t800pro, leg_sweep):
+    """Standard suspended preview only. Old recordings retain their own phase."""
+    return t800pro and leg_sweep == "hip_pitch"
+
+
+def recording_name(group, delay_mode, leg_sweep="all", *, arm_sweep="all", anti_phase=False):
     suffix = "" if leg_sweep == "all" else f"_{leg_sweep}"
+    if arm_sweep != "all":
+        if group != "arms" or leg_sweep != "all" or arm_sweep not in ARM_JOINT_TYPES:
+            raise ValueError("arm_sweep requires a shoulder or elbow pair and --group arms")
+        suffix = f"_{arm_sweep}"
     if anti_phase:
         if group != "legs" or leg_sweep not in ("hip_pitch", "knee_pitch"):
             raise ValueError("anti_phase requires --group legs --leg_sweep hip_pitch or knee_pitch")
@@ -81,6 +90,42 @@ def validate_robot(recorded, robot_name):
         raise ValueError(f"Robot mismatch: recording={source}, environment={robot_name}")
 
 
+def configure_t800pro_hands(cfg, data=None, *, wrist_diagnostic=False):
+    """Resolve the payload before creating the articulation. Legacy models had hands."""
+    if cfg.sim2real.robot_name != "t800pro_sim":
+        return None
+    spawn = cfg.scene.robot.spawn
+    record = data["experiment"] if data is not None else {}
+    manifest = data.get("capture_manifest", {}) if data is not None else {}
+    if data is None:
+        hands = "with_hands" if wrist_diagnostic else "no_hands"
+    else:
+        hands = record.get("hand_configuration", manifest.get("hand_configuration", "with_hands"))
+    if hands not in ("with_hands", "no_hands") or manifest.get("hand_configuration", hands) != hands:
+        raise ValueError("Unknown or inconsistent T800 Pro hand configuration")
+    if wrist_diagnostic:
+        if hands == "no_hands":
+            raise ValueError("Bare wrist-roll inertia unavailable for 26-DoF replay. Use the 22-DoF model.")
+        print("[T800 Pro] 26-DoF wrist diagnostic uses the original model WITH hands")
+        return hands
+    directory = Path(spawn.asset_path).parent
+    filename = "serial_t800pro_pace_22dof" + ("_no_hands" if hands == "no_hands" else "") + ".urdf"
+    path = directory / filename
+    if not path.is_file():
+        raise FileNotFoundError("Run python scripts/pace/prepare_t800pro.py first")
+    if record.get("asset", filename) != filename:
+        raise ValueError("Hand configuration differs from recorded asset")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    for recorded_hash in (record.get("urdf_sha256"), manifest.get("preview_urdf_sha256")):
+        if recorded_hash and recorded_hash != digest:
+            raise ValueError("T800 Pro recording and payload URDF differ")
+    spawn.asset_path = str(path)
+    usd_dir = directory.parent / "usd_locked"
+    spawn.usd_dir = str(usd_dir / "no_hands" if hands == "no_hands" else usd_dir)
+    print(f"[T800 Pro] {hands}: {filename}")
+    return hands
+
+
 def check_target_limits(commands, bias, limits, joint_order):
     """Compare physical targets in configuration order to the loaded articulation."""
     physical = commands + bias
@@ -92,6 +137,20 @@ def check_target_limits(commands, bias, limits, joint_order):
 
 
 LEG_JOINT_TYPES = ("hip_pitch", "hip_roll", "hip_yaw", "knee_pitch", "ankle_pitch", "ankle_roll")
+
+
+ARM_JOINT_TYPES = ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow_pitch", "elbow_yaw")
+
+
+def select_arm_sweep(joint_order, mode):
+    """Select exactly one mirrored pair without relying on the articulation order."""
+    if mode not in ARM_JOINT_TYPES:
+        raise ValueError(f"Unknown arm sweep: {mode}")
+    expected = {f"{mode.upper()}_{side}" for side in ("L", "R")}
+    selected = [i for i, name in enumerate(joint_order) if name[4:] in expected]
+    if len(selected) != 2 or {joint_order[i][4:] for i in selected} != expected:
+        raise ValueError("Arm sweep requires exactly one left/right joint pair")
+    return selected
 
 
 def select_leg_sweep(joint_order, mode):
@@ -116,24 +175,63 @@ def configure_delay(env_cfg, mode):
         actuator.class_type = PaceDCMotorCmdDelay if mode == "command" else PaceDCMotor
 
 
-def configure_s800_multirate(cfg, recording, mode):
-    """Use 1 ms steps while retaining the 5 ms command/measurement grid."""
-    from pace_sim2real.utils.pace_actuator import PaceDCMotor500Hz
+def sdk_robot_name(manifest):
+    # Historical untagged captures predate the T800 Pro runner.
+    robot = manifest.get("robot", "robot_s")
+    if robot not in ("robot_s", "t800pro") or ("robot" not in manifest and manifest["sample_dt"] != .005):
+        raise ValueError("Missing or unsupported SDK robot")
+    return {"robot_s": "s800_sim", "t800pro": "t800pro_sim"}[robot]
 
+
+def configure_recording_clock(cfg, record):
+    """Use the recording grid for ordinary replay, including legacy 200 Hz."""
+    dt = record.get("physics_dt", cfg.sim.dt)
+    if dt not in (.002, .005) or record.get("decimation", 1) != 1 or record.get("sample_dt", dt) != dt:
+        raise ValueError("Expected a 500 Hz or legacy 200 Hz recording")
+    cfg.sim.dt = dt
+    cfg.decimation = 1
+    cfg.sim2real.bounds_params = cfg.sim2real.bounds_params.clone()
+    cfg.sim2real.bounds_params[-1, 1] = round(.050 / dt)
+    for actuator in cfg.scene.robot.actuators.values():
+        actuator.max_delay = round(.050 / dt)
+
+
+def configure_s800_multirate(cfg, recording, mode):
+    """Legacy S800 only: align 5 ms measurements with a 2 ms PD update."""
     record = recording.get("experiment", {})
     if (record.get("runtime_simulation") is not False or "gt" in recording
+            or record.get("robot_name", "s800_sim") != "s800_sim"
             or mode != "torque" or record.get("physics_dt") != .005 or record.get("decimation") != 1):
-        raise ValueError("Multirate replay requires real 200 Hz data and torque delay")
+        raise ValueError("--multirate is only for legacy 200 Hz S800 torque replay. Omit it for 500 Hz.")
+    from pace_sim2real.utils.pace_actuator import PaceDCMotor500Hz
+
     cfg.sim.dt = .001
     cfg.decimation = 5
-    cfg.sim.render_interval = 5
+    cfg.sim.render_interval = cfg.decimation
     # Fixed-base, suspended real recordings only. No network ground/sky assets.
     cfg.scene.ground = cfg.scene.sky_light = None
     cfg.sim2real.bounds_params = cfg.sim2real.bounds_params.clone()
-    cfg.sim2real.bounds_params[-1] *= 5  # preserve 0..50 ms physical search window
+    cfg.sim2real.bounds_params[-1, 1] = 50  # preserve 0..50 ms physical search window
     for actuator in cfg.scene.robot.actuators.values():
         actuator.class_type = PaceDCMotor500Hz
-        actuator.max_delay *= 5
+        actuator.max_delay = 50
+
+
+def single_rate_metadata(dt, mode):
+    return dict(physics_dt=dt, pd_dt=dt, sample_dt=dt, decimation=1,
+                delay_step_ms=dt * 1000, delay_mode=mode)
+
+
+def convert_delay_units(params, source_ms, target_ms):
+    """Preserve the source actuator's effective integer delay when changing clocks."""
+    if source_ms is None or source_ms == target_ms:
+        return params
+    delay_ms = int(params[-1].round().item()) * source_ms
+    if delay_ms % target_ms:
+        raise ValueError(f"{delay_ms} ms is not representable with {target_ms:g} ms steps")
+    converted = params.clone()
+    converted[-1] = delay_ms / target_ms
+    return converted
 
 
 def multirate_metadata():
@@ -151,15 +249,16 @@ def group_chirp(dt, duration, rest, ramp, f0, f1, center, amplitude, selected):
     if n_sweep < 2:
         raise ValueError("Chirp needs at least two samples")
     time = torch.arange(n_sweep + 2 * n_rest, device=center.device) * dt
-    t = torch.arange(n_sweep, device=center.device) * dt
-    phase = 2 * torch.pi * (f0 * t[:, None] + (f1 - f0) * t[:, None] ** 2 / (2 * n_sweep * dt))
+    # Avoid accumulating float32 phase error at the high-frequency end.
+    t = torch.arange(n_sweep, device=center.device, dtype=torch.float64) * dt
+    phase = 2 * torch.pi * (f0 * t[:, None] + (f1.double() - f0) * t[:, None] ** 2 / (2 * n_sweep * dt))
     window = torch.ones_like(t)
     if ramp:
         edge = torch.minimum(t, t[-1] - t).clamp(0, ramp) / ramp
         window = 0.5 - 0.5 * torch.cos(torch.pi * edge)
     commands = center.repeat(len(time), 1)
     commands[n_rest:n_rest + n_sweep, selected] += (
-        window[:, None] * torch.sin(phase[:, selected]) * amplitude[selected]
+        (window[:, None] * torch.sin(phase[:, selected])).to(center.dtype) * amplitude[selected]
     )
     return time, commands
 
@@ -236,10 +335,11 @@ def validate_recording(data, joint_order, selected, current, *, allow_fixture_co
     recorded = data.get("experiment", {})
     if s800_multirate and (
         recorded.get("runtime_simulation") is not False or "gt" in data
+        or recorded.get("robot_name", "s800_sim") != "s800_sim"
         or (recorded.get("physics_dt"), recorded.get("decimation")) != (.005, 1)
         or (current["physics_dt"], current["decimation"], current["delay_mode"]) != (.001, 5, "torque")
     ):
-        raise ValueError("Expected 5 ms real samples and five 1 ms torque replay steps")
+        raise ValueError("Expected legacy 5 ms S800 samples with five 1 ms torque replay steps")
     for key in ("delay_mode", "physics_dt", "decimation", "self_collisions", "asset", "urdf_sha256"):
         if s800_multirate and key in ("physics_dt", "decimation"):
             continue  # the two grids and sample timestamps were checked above

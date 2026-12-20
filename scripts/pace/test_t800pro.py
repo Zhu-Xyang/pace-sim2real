@@ -1,6 +1,7 @@
 """CPU checks for the T800 Pro sweep and generated model."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 import xml.etree.ElementTree as ET
@@ -8,21 +9,37 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import torch
 
-from experiment_utils import (LEG_JOINT_TYPES, check_target_limits, group_chirp,
+from experiment_utils import (ARM_JOINT_TYPES, select_arm_sweep, LEG_JOINT_TYPES, check_target_limits, group_chirp,
                               recording_name, select_leg_sweep, validate_robot)
 from hip_hold_gains import apply_stand_holds
 from prepare_t800pro import DEFAULT_SOURCE, OUTPUT
 from s800_clearance import LegClearance
-from s800_motion import split_leg_motion
+from s800_motion import apply_t800pro_elbows, hold_standing_legs, nominal_motion, split_leg_motion
+from experiment_utils import configure_t800pro_hands
 from wrist_diagnostic import WRISTS, configure
 
 
 class SweepTests(unittest.TestCase):
+    def test_baseline_clock_and_waveform(self):
+        t, q = group_chirp(.002, 20., 1., 2., .1, torch.tensor([4., 6.]),
+                           torch.tensor([0., .37]), torch.tensor([.5, .27]), [0, 1])
+        self.assertEqual(q.shape, (11000, 2))
+        self.assertEqual(q.dtype, torch.float32)
+        self.assertAlmostEqual(float(t[-1]), 21.998, places=5)
+        torch.testing.assert_close(q[:500], q[-500:])
+        # Independent double precision reference at the high-frequency end.
+        x = np.arange(10000) / 500
+        window = .5 - .5*np.cos(np.pi*np.minimum(x, x[-1]-x).clip(0, 2)/2)
+        ref = .37 + .27*window*np.sin(2*np.pi*(.1*x + (6.-.1)*x**2/40))
+        np.testing.assert_allclose(q[500:-500,1].numpy(), ref, atol=1e-7, rtol=0)
+
     def test_anti_phase_changes_only_right_excitation(self):
         for mode, center, amplitude in (("hip_pitch", 0., .5), ("knee_pitch", 1.925, .4)):
             names = ["J09_KNEE_PITCH_R", "J00_HIP_PITCH_L", "J03_KNEE_PITCH_L", "J06_HIP_PITCH_R"]
             c, a, selected = split_leg_motion(names, mode, t800pro=True, anti_phase=True)
-            original, same_phase, indices = split_leg_motion(names, mode, t800pro=True)
+            original, same_phase, indices = split_leg_motion(names, mode, t800pro=True, anti_phase=False)
+            _, default, _ = split_leg_motion(names, mode, t800pro=True)
+            torch.testing.assert_close(default, a if mode == "hip_pitch" else same_phase)
             self.assertEqual(selected, indices)
             self.assertTrue(torch.equal(c, original))
             right, left = sorted(selected, key=lambda i: names[i][-1], reverse=True)
@@ -61,7 +78,8 @@ class SweepTests(unittest.TestCase):
         names = ["J00_HIP_PITCH_L", "J01_HIP_ROLL_L", "J02_HIP_YAW_L", "J03_KNEE_PITCH_L",
                  "J04_ANKLE_PITCH_L", "J05_ANKLE_ROLL_L", "J13_SHOULDER_PITCH_L"]
         stand = {n: {"kp": 200., "kd": 5.} for n in names}
-        for mode, held in (("hip_pitch", [1, 2]), ("hip_yaw", [0, 1]), ("knee_pitch", [0, 1, 2, 6])):
+        for mode, held in (("hip_pitch", [1, 2]), ("hip_yaw", [0, 1]),
+                           ("knee_pitch", [0, 1, 2, 6]), ("arms", list(range(6)))):
             actuator = SimpleNamespace(stiffness={".*": 10.}, damping=2.)
             apply_stand_holds(actuator, names, mode, stand)
             for i, name in enumerate(names):
@@ -74,7 +92,7 @@ class SweepTests(unittest.TestCase):
 @unittest.skipUnless((OUTPUT / "motors.json").exists(), "Run prepare_t800pro.py for model tests")
 class ModelTests(unittest.TestCase):
     def setUp(self):
-        self.path = OUTPUT / "urdf/serial_t800pro_pace_22dof.urdf"
+        self.path = OUTPUT / "urdf/serial_t800pro_pace_22dof_no_hands.urdf"
         self.root = ET.parse(self.path)
         self.names = sorted(j.get("name") for j in self.root.findall("joint") if j.get("type") != "fixed")
 
@@ -98,6 +116,94 @@ class ModelTests(unittest.TestCase):
                 self.assertTrue((path.parent / obj).is_file())
                 mesh.set("filename", obj)
             self.assertEqual(ET.tostring(original.getroot()), ET.tostring(ET.parse(path).getroot()))
+
+    def test_bare_wrist_preserves_fixed_frames_and_forearm(self):
+        full = ET.parse(OUTPUT / "urdf/serial_t800pro_pace_22dof.urdf")
+        def mass(root):
+            return sum(float(x.get("value")) for x in root.findall("link/inertial/mass"))
+        self.assertAlmostEqual(mass(full) - mass(self.root), 2 * .7225629)
+        for side in ("L", "R"):
+            for part in ("WRIST_PITCH", "ELBOW_YAW", "ELBOW_PITCH"):
+                q = f"link[@name='LINK_{part}_{side}']"
+                self.assertEqual(ET.tostring(full.find(q)), ET.tostring(self.root.find(q)))
+            self.assertEqual(len(self.root.find(f"link[@name='LINK_WRIST_ROLL_{side}']")), 0)
+        self.assertFalse(any("THUMB" in x.get("name") or "INDEX" in x.get("name") or "MIDDLE" in x.get("name")
+                             for x in self.root.findall("link")))
+        self.assertEqual(len(self.names), 22)
+
+    def test_payload_replay(self):
+        spawn = SimpleNamespace(asset_path=str(self.path))
+        cfg = SimpleNamespace(sim2real=SimpleNamespace(robot_name="t800pro_sim"),
+                              scene=SimpleNamespace(robot=SimpleNamespace(spawn=spawn)))
+        self.assertEqual(configure_t800pro_hands(cfg), "no_hands")
+        self.assertEqual(Path(spawn.asset_path), self.path)
+        self.assertEqual(configure_t800pro_hands(cfg, {"experiment": {}}), "with_hands")
+        self.assertEqual(Path(spawn.asset_path).name, "serial_t800pro_pace_22dof.urdf")
+        rec = {"experiment": {}, "capture_manifest": {"hand_configuration": "no_hands"}}
+        self.assertEqual(configure_t800pro_hands(cfg, rec), "no_hands")
+        with self.assertRaisesRegex(ValueError, "26-DoF"):
+            configure_t800pro_hands(cfg, rec, wrist_diagnostic=True)
+        rec["experiment"]["hand_configuration"] = "with_hands"
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            configure_t800pro_hands(cfg, rec)
+
+    def test_individual_500hz_sweeps(self):
+        limits = torch.tensor([[float(self.root.find(f"joint[@name='{n}']/limit").get(k))
+                                for k in ("lower", "upper")] for n in self.names])
+        filenames = set()
+        for mode in (*LEG_JOINT_TYPES, *ARM_JOINT_TYPES):
+            with self.subTest(mode=mode):
+                if mode in ARM_JOINT_TYPES:
+                    c, a = nominal_motion(self.names)
+                    hold_standing_legs(self.names, c, a)
+                    self.assertFalse(c[:12].any() or a[:12].any())
+                    selected = select_arm_sweep(self.names, mode)
+                    filename = recording_name("arms", "command", arm_sweep=mode)
+                else:
+                    c, a, selected = split_leg_motion(self.names, mode, t800pro=True)
+                    if mode == "hip_yaw":
+                        torch.testing.assert_close(c[[1, 7]], torch.tensor([.35, -.35]))
+                        torch.testing.assert_close(a[selected], torch.tensor([.56, -.56]))
+                        _, old, pair = split_leg_motion(self.names, mode)
+                        torch.testing.assert_close(old[pair], torch.tensor([.70, -.70]))
+                    filename = recording_name("legs", "command", mode, anti_phase=mode == "hip_pitch")
+                apply_t800pro_elbows(self.names, selected, c, a)
+                filenames.add(filename)
+                _, q = group_chirp(.002, 20., 1., 2., .1, torch.full((1,22), 4.), c, a, selected)
+                self.assertEqual(q.shape, (11000, 22))
+                moving = (q != c).any(0).nonzero().flatten().tolist()
+                self.assertEqual([self.names[j][4:] for j in moving], [mode.upper()+"_L", mode.upper()+"_R"])
+                elbows = q[:, select_arm_sweep(self.names, "elbow_pitch")]
+                if mode == "elbow_pitch":
+                    self.assertAlmostEqual(float(elbows.min()), -.9, places=4)
+                    self.assertAlmostEqual(float(elbows.max()), 0., places=4)
+                else:
+                    self.assertFalse(elbows.any())
+                check_target_limits(q, torch.zeros(22), limits, self.names)
+        self.assertEqual(len(filenames), 11)
+        with self.assertRaises(ValueError):
+            select_arm_sweep(self.names[:-1], "elbow_yaw")
+        with self.assertRaises(ValueError):
+            recording_name("legs", "command", arm_sweep="shoulder_pitch")
+
+    def test_arm_sweeps_follow_pd_stand(self):
+        import yaml
+        from prepare_t800pro import DEFAULT_STAND
+        stand = yaml.safe_load(DEFAULT_STAND.read_text())
+        motors = json.loads((OUTPUT / "motors.json").read_text())
+        actuator = SimpleNamespace(stiffness=10., damping=2.)
+        apply_stand_holds(actuator, self.names, "arms", motors)
+        for key in ("stiffness", "damping"):
+            gains = getattr(actuator, key)
+            self.assertEqual([gains[n] for n in self.names[:12]], sum(stand[key][:2], []))
+        for names in (self.names, sorted(self.names + list(WRISTS))):
+            c, a = nominal_motion(names)
+            previous = c.clone(), a.clone()
+            hold_standing_legs(names, c, a)
+            self.assertEqual(c[:12].tolist(), sum(stand["desired_joint_position"][:2], []))
+            self.assertFalse(a[:12].any())
+            for new, old in zip((c, a), previous):
+                torch.testing.assert_close(new[12:], old[12:])
 
     def test_bilateral_plans(self):
         self.assertEqual(len(self.names), 22)

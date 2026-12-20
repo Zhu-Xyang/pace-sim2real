@@ -11,8 +11,10 @@ import math
 from pathlib import Path
 from datetime import datetime
 import json
-from experiment_utils import (select_groups, recording_name, configure_delay, group_chirp, actuator_metadata,
-                              validate_robot, check_target_limits)
+from experiment_utils import (ARM_JOINT_TYPES, select_arm_sweep, default_anti_phase,
+                              configure_t800pro_hands,
+                              select_groups, recording_name, configure_delay, group_chirp, actuator_metadata,
+                              validate_robot, check_target_limits, configure_recording_clock, convert_delay_units)
 
 from kit_startup import pace_kit_args
 
@@ -28,13 +30,13 @@ parser.add_argument("--task", type=str, default="Isaac-Pace-S800-v0", help="Name
 parser.add_argument("--min_frequency", type=float, default=0.1, help="Minimum frequency for the chirp signal in Hz.")
 parser.add_argument("--max_frequency", type=float, default=4.0, help="统一扫频上限 Hz；--grouped_sweep 开启时使用逐关节上限。")
 parser.add_argument("--grouped_sweep", action=argparse.BooleanOptionalAction, default=False,
-                    help="使用逐关节 3/6 Hz 上限，左右对应关节同相位；与 --group 的部位分组不同。")
+                    help="使用逐关节 3/6 Hz 上限，左右对应关节同频率；与 --group 的部位分组不同。")
 parser.add_argument("--duration", type=float, default=20.0, help="Duration of the chirp signal in seconds.")
 parser.add_argument("--group", choices=("all", "legs", "torso", "arms"), default="all",
                     help="只激励这一组，其余关节维持中心目标。arms 扫肩肘，腕部不激励。")
 parser.add_argument("--delay_mode", choices=("command", "torque"), default=None,
                     help="T800 Pro 和分组实验默认 command，S800 全身实验默认 torque。")
-parser.add_argument("--delay_steps", type=int, default=4, help="200hz下仿真注入的整数延时步数。")
+parser.add_argument("--delay_steps", type=int, default=None, help="仿真延时步数，默认 20 ms（500 Hz 为 10 步）。")
 parser.add_argument("--rest", type=float, default=1.0, help="扫频前后各静止多少秒。")
 parser.add_argument("--ramp", type=float, default=2.0, help="扫频首尾各淡入淡出多少秒。")
 parser.add_argument("--self_collisions", action=argparse.BooleanOptionalAction, default=None,
@@ -47,13 +49,17 @@ parser.add_argument("--trajectory_profile", choices=("scaled_legacy", "clearance
 parser.add_argument("--scale_factor", type=float, default=None,
                     help="仅 scaled_legacy 使用：本组原 scale 的乘数 (0,1]；legs/all 默认 0.8，上身组默认 1。")
 parser.add_argument("--clearance_margin", type=float, default=0.02, help="腿间和离地最小保守间隙 [m]。")
+parser.add_argument("--input_delay_step_ms", type=int, choices=(1, 2, 5),
+                    help="--replay_params 原始延时单位，省略时按回放周期解释。")
 parser.add_argument("--replay_params", type=Path, help="配合 replay_recording，加载完整拟合参数向量；delay 按 fit 的 round 规则执行。")
 parser.add_argument("--replay_recording", type=Path, help="完整导出PT：逐点回放目标、记录PD和初始实测状态，不加载拟合参数。")
 parser.add_argument("--trajectory_plan", type=Path, default=None, help="读取之前保存的 trajectory.json 中的中心和幅值，仍须通过检查。")
+parser.add_argument("--arm_sweep", choices=("all", *ARM_JOINT_TYPES), default="all",
+                    help="配合 --group arms 选择左右同一对肩或肘关节，默认整组。")
 parser.add_argument("--leg_sweep", choices=("all", "hips", "knee_ankle", "hip_pitch", "hip_roll", "hip_yaw", "knee_pitch", "ankle_pitch", "ankle_roll"), default="all",
                     help="legs 分两次采集：hips 仅扫髋；knee_ankle 抬髋保持、按历史幅值扫膝踝。")
-parser.add_argument("--anti_phase", action="store_true",
-                    help="T800 Pro 悬吊仿真，单扫 hip_pitch 或 knee_pitch 时左右腿反相。")
+parser.add_argument("--anti_phase", action=argparse.BooleanOptionalAction, default=None,
+                    help="T800 Pro 悬吊仿真，单扫 hip_pitch 默认反相，knee_pitch 默认同相。用 --no-anti_phase 指定同相。")
 parser.add_argument("--hip_hold_kp", type=float, nargs=3, metavar=("PITCH", "ROLL", "YAW"),
                     help="仅 knee_pitch 扫频：双侧 hip 保持 Kp；不传则沿用配置。")
 parser.add_argument("--hip_hold_kd", type=float, nargs=3, metavar=("PITCH", "ROLL", "YAW"),
@@ -77,7 +83,7 @@ parser.add_argument("--fixture_joint_check", action=argparse.BooleanOptionalActi
                     help="默认开启实测方向约束；关掉后可以故意让腿向后/向内摆，用来观察门槛/立柱碰撞。")
 parser.add_argument("--seed", type=int, default=0, help="仿真环境随机种子。")
 parser.add_argument("--wrist_diagnostic", action="store_true",
-                    help="使用 26 自由度资产，四个 wrist 只保持零位；保存完整 PD 力矩诊断。")
+                    help="使用 26 自由度资产（T800 Pro 带手版），四个 wrist 只保持零位；保存完整 PD 力矩诊断。")
 parser.add_argument("--wrist_kp", type=float, default=20., help="wrist diagnostic 保持 Kp，2026-11-05 仿真基线。")
 parser.add_argument("--wrist_kd", type=float, default=1., help="wrist diagnostic 保持 Kd，2026-11-05 仿真基线。")
 parser.add_argument("--encoder_bias", type=float, default=None,
@@ -139,14 +145,22 @@ def main():
         motors = json.loads((project_root() / "assets_robot/t800pro/motors.json").read_text())
         if args_cli.fixture and not args_cli.fixture_plan:
             raise ValueError("T800 Pro needs an explicit --fixture_plan instead of the S800 stand")
+    if args_cli.arm_sweep != "all" and (args_cli.group != "arms" or args_cli.wrist_diagnostic
+            or args_cli.trajectory_plan or args_cli.trajectory_profile == "clearance"):
+        raise ValueError("arm_sweep requires --group arms without wrist_diagnostic, trajectory_plan or clearance")
     if args_cli.scale_factor is not None and (args_cli.trajectory_profile != "scaled_legacy" or args_cli.trajectory_plan):
         raise ValueError("scale_factor requires scaled_legacy without a trajectory_plan")
     if args_cli.leg_sweep != "all" and (args_cli.group != "legs" or
             args_cli.trajectory_profile != "legacy" or args_cli.trajectory_plan or args_cli.scale_factor is not None):
         raise ValueError("leg_sweep requires --group legs --trajectory_profile legacy, without trajectory_plan/scale_factor")
+    if args_cli.input_delay_step_ms and not args_cli.replay_params:
+        raise ValueError("--input_delay_step_ms requires --replay_params")
     if args_cli.replay_params and not args_cli.replay_recording:
         raise ValueError("replay_params requires replay_recording")
     fixture_requested = args_cli.fixture or args_cli.fixture_plan is not None
+    if args_cli.anti_phase is None:
+        args_cli.anti_phase = (default_anti_phase(t800pro, args_cli.leg_sweep)
+                               and not fixture_requested and not args_cli.replay_recording)
     if args_cli.anti_phase and (not t800pro or fixture_requested or args_cli.leg_sweep not in ("hip_pitch", "knee_pitch")
                                 or args_cli.replay_recording or args_cli.knee_yaw_out):
         raise ValueError("--anti_phase requires T800 Pro hip_pitch or knee_pitch without fixture, knee_yaw_out or replay")
@@ -170,20 +184,25 @@ def main():
             raise ValueError("Replay joint order mismatch")
         rec = replay["experiment"]
         validate_robot(rec, robot_name)
-        if rec.get("leg_sweep", "all") != args_cli.leg_sweep or rec.get("group") != args_cli.group:
+        if (rec.get("leg_sweep", "all") != args_cli.leg_sweep or rec.get("group") != args_cli.group
+                or rec.get("arm_sweep", "all") != args_cli.arm_sweep):
             raise ValueError("Replay group mismatch")
         for key in ("duration", "rest", "ramp"):
             setattr(args_cli, key, rec[key])
-        env_cfg.sim.dt = rec["physics_dt"]
-        env_cfg.decimation = rec["decimation"]
+        configure_recording_clock(env_cfg, rec)
         for attr, key in (("stiffness", "kp"), ("damping", "kd")):
             setattr(env_cfg.scene.robot.actuators["joints"], attr,
                     {n: float(rec[key][i]) for i,n in enumerate(replay["joint_names"])})
         print(f"[replay] recorded targets, PD and initial state from {args_cli.replay_recording}")
+    hand_configuration = configure_t800pro_hands(env_cfg, replay, wrist_diagnostic=args_cli.wrist_diagnostic)
+    # Keep the GUI at 50 render calls per simulated second, including old 200 Hz replay.
+    env_cfg.sim.render_interval = round(.020 / env_cfg.sim.dt)
+    stand_legs = t800pro and args_cli.group == "arms" and replay is None and not args_cli.trajectory_plan
     # Single-joint previews: deployment hold gains; preserve the excited pair PD.
     # Recorded replay must retain its own gains. Explicit hip CLI overrides below win.
     stand_modes = ("knee_pitch", "hip_yaw", "hip_pitch") if t800pro else ("knee_pitch", "hip_yaw")
-    if args_cli.leg_sweep in stand_modes and not args_cli.replay_recording:
+    if stand_legs or (args_cli.leg_sweep in stand_modes and replay is None):
+        hold_mode = "arms" if stand_legs else args_cli.leg_sweep
         from hip_hold_gains import apply_stand_holds
         if t800pro:
             hold_file = "T800 Pro pd_stand"
@@ -193,8 +212,8 @@ def main():
                          else "hip_yaw_pd_stand_gains.json")
             nominal = json.loads((Path(__file__).with_name(hold_file)).read_text())
         apply_stand_holds(env_cfg.scene.robot.actuators["joints"], env_cfg.sim2real.joint_order,
-                          args_cli.leg_sweep, nominal)
-        print(f"[hold] {hold_file}; {args_cli.leg_sweep} sweep PD retained")
+                          hold_mode, nominal)
+        print(f"[hold] {hold_file}; {hold_mode} sweep PD retained")
     if args_cli.reversed_holder and args_cli.leg_sweep == "knee_pitch":
         # Retain strong pitch hold; restore lower-stiffness simulation holds
         # for roll/yaw and the original more-damped ankle pitch setting.
@@ -374,6 +393,8 @@ def main():
 
     bias = torch.full((1, len(joint_order)), GT_BIAS, device=env.unwrapped.device)
 
+    if args_cli.delay_steps is None:
+        args_cli.delay_steps = round(.020 / env_cfg.sim.dt)
     time_lag = torch.tensor([args_cli.delay_steps], dtype=torch.int, device=env.unwrapped.device)
     if args_cli.replay_params:
         fitted = torch.load(args_cli.replay_params, map_location=env.unwrapped.device, weights_only=True).flatten()
@@ -383,12 +404,16 @@ def main():
         if torch.any(fitted[:3*n] < 0):
             raise ValueError("Negative fitted inertia/friction")
         armature, damping, friction, bias = [fitted[b*n:(b+1)*n].reshape(1,n) for b in range(4)]
+        fitted = convert_delay_units(fitted, args_cli.input_delay_step_ms, env_cfg.sim.dt * 1000)
         args_cli.delay_steps = int(fitted[-1].round().item())
         time_lag = fitted[-1:].round().to(torch.int)
         print(f"[replay] fitted dynamics/bias; delay={float(fitted[-1]):.6f} -> {args_cli.delay_steps} steps")
     _, selected = select_groups(args_cli.group, joint_order)
     wrist_indices = [i for i, name in enumerate(joint_order) if "WRIST" in name] if wrist_diagnostic else []
     selected = [i for i in selected if i not in wrist_indices]
+    if args_cli.arm_sweep != "all":
+        selected = select_arm_sweep(joint_order, args_cli.arm_sweep)
+        print(f"[arm_sweep] {args_cli.arm_sweep}; excited={[joint_order[i] for i in selected]}")
     split_motion = None
     if args_cli.leg_sweep != "all":
         from s800_motion import split_leg_motion
@@ -479,6 +504,17 @@ def main():
         center, amplitude = scaled_nominal_motion(
             joint_order, selected, scale_factor, hold_arms_outward=args_cli.group == "legs")
         print(f"[trajectory] original normalized bias/direction, scale factor={scale_factor}; no collision-free guarantee", flush=True)
+    if args_cli.arm_sweep != "all":
+        # Keep the original hold pose. The saved plan must also have zero amplitude on held joints.
+        pair_amplitude = torch.zeros_like(amplitude)
+        pair_amplitude[selected] = amplitude[selected]
+        amplitude = pair_amplitude
+    if t800pro and replay is None and not args_cli.trajectory_plan:
+        from s800_motion import apply_t800pro_elbows
+        apply_t800pro_elbows(joint_order, selected, center, amplitude, scale_factor or 1.)
+    if stand_legs:
+        from s800_motion import hold_standing_legs
+        hold_standing_legs(joint_order, center, amplitude)
     # Compute the normalized waveform on the actual simulation device first.
     t, wave = group_chirp(1 / sample_rate, duration, args_cli.rest, args_cli.ramp,
                          f0, f1_per_joint, torch.zeros(len(joint_order), device=env.unwrapped.device),
@@ -492,6 +528,8 @@ def main():
     if args_cli.trajectory_plan:
         plan = json.loads(args_cli.trajectory_plan.read_text())
         validate_robot(plan, robot_name)
+        if t800pro and plan.get("hand_configuration", "with_hands") != hand_configuration:
+            raise ValueError("Trajectory plan hand configuration differs. Regenerate the preview.")
         if plan["joint_order"] != list(joint_order):
             raise ValueError("Trajectory plan joint order differs from environment")
         center = torch.tensor(plan["center_rad"], dtype=torch.float32)
@@ -549,11 +587,19 @@ def main():
     trajectory = torch.zeros((num_steps, articulation.num_joints), device=env.unwrapped.device)
     trajectory[:, joint_ids] = commands
     metadata = actuator_metadata(env, env_cfg, joint_ids, mode)
-    metadata.update(group=args_cli.group, rest=args_cli.rest, ramp=args_cli.ramp,
-                    duration=duration, f0=f0, f1_per_joint=f1_per_joint.cpu(),
+    metadata.update(sample_dt=env_cfg.sim.dt * env_cfg.decimation, delay_step_ms=env_cfg.sim.dt * 1000,
+                    group=args_cli.group, rest=args_cli.rest, ramp=args_cli.ramp,
+                    duration=duration, f0=f0, f1_per_joint=f1_per_joint.cpu().flatten(),
                     trajectory_profile=args_cli.trajectory_profile, center_rad=center.cpu(),
                     signed_amplitude_rad=amplitude.cpu(), planned_clearance=planned_report,
                     fixture_joint_ranges=fixture_joint_plan, scale_factor=scale_factor)
+    if t800pro:
+        import hashlib
+        source = project_root() / "assets_robot/t800pro/original/urdf/serial_t800pro.urdf"
+        metadata["hand_configuration"] = hand_configuration
+        metadata["sdk_urdf_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    if args_cli.arm_sweep != "all":
+        metadata["arm_sweep"] = args_cli.arm_sweep
     if split_motion is not None:
         metadata["anti_phase"] = (args_cli.anti_phase if replay is None else
                                   replay["experiment"].get("anti_phase", False))
@@ -592,7 +638,7 @@ def main():
         applied_step = torch.zeros_like(dof_torque_buffer)
         kp = metadata["kp"].to(env.unwrapped.device)
         kd = metadata["kd"].to(env.unwrapped.device)
-    time_data = t
+    time_data = torch.arange(num_steps, dtype=torch.float64) * env_cfg.sim.dt
     while simulation_app.is_running():
         # run everything in inference mode
         with torch.inference_mode():
@@ -679,13 +725,14 @@ def main():
     sleep(1)  # wait a bit for everything to settle
 
     (data_dir).mkdir(parents=True, exist_ok=True)
-    default_name = recording_name(args_cli.group, mode, args_cli.leg_sweep, anti_phase=metadata.get("anti_phase", False))
+    default_name = recording_name(args_cli.group, mode, args_cli.leg_sweep, arm_sweep=args_cli.arm_sweep, anti_phase=metadata.get("anti_phase", False))
     if wrist_diagnostic:
         default_name = Path(default_name).stem + "_wrist26.pt"
     output = Path(args_cli.output) if args_cli.output else data_dir / default_name
     if not output.is_absolute():
         output = project_root() / "data" / output
     output.parent.mkdir(parents=True, exist_ok=True)
+    metadata["preview_accepted"] = not rejected
     if rejected:
         output = output.with_name(output.stem + ".rejected.pt")
     if output.exists():
@@ -705,11 +752,14 @@ def main():
                     sidecar.rename(archived.with_suffix(suffix))
         print(f"[archive] {archived}", flush=True)
     plan = {"robot_name": robot_name, "joint_order": list(joint_order), "center_rad": center.tolist(),
+            "arm_sweep": args_cli.arm_sweep, "leg_sweep": args_cli.leg_sweep,
             "anti_phase": metadata.get("anti_phase", False),
             "signed_amplitude_rad": amplitude.tolist(), "profile": args_cli.trajectory_profile,
             "planned_clearance": planned_report, "actual_clearance": actual_report,
             "fixture": fixture_summary,
             "limitations": "Sampled URDF visual/collision box envelopes; cross-leg/ground/leg-limits only, not continuous or whole-body certification. Fixture contact is reported by the simulator, not certified against the real stand."}
+    if t800pro:
+        plan["hand_configuration"] = hand_configuration
     output.with_suffix(".trajectory.json").write_text(json.dumps(plan, indent=2))
     torque_data = {}
     if wrist_diagnostic:

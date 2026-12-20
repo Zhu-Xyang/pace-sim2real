@@ -43,8 +43,11 @@ def apply_hip_hold_gains(actuator, joint_names, mode, kp=None, kd=None):
 
 def apply_stand_holds(actuator, joint_names, mode, stand):
     """Keep sweep gains on the excited pair and use stand gains for selected holds."""
-    held_hips = {"hip_yaw": ("HIP_PITCH", "HIP_ROLL"), "hip_pitch": ("HIP_ROLL", "HIP_YAW")}
-    if mode not in (*held_hips, "knee_pitch"):
+    held_types = {"hip_yaw": ("HIP_PITCH", "HIP_ROLL"), "hip_pitch": ("HIP_ROLL", "HIP_YAW")}
+    if mode == "arms":
+        from experiment_utils import LEG_JOINT_TYPES
+        held_types["arms"] = tuple(k.upper() for k in LEG_JOINT_TYPES)
+    if mode not in (*held_types, "knee_pitch"):
         raise ValueError(f"Unsupported stand hold: {mode}")
     for attr, key in (("stiffness", "kp"), ("damping", "kd")):
         original = getattr(actuator, attr)
@@ -55,7 +58,7 @@ def apply_stand_holds(actuator, joint_names, mode, stand):
                 # Keep the low ankle gains for hanging knee trials.
                 kp, kd = (90., 1.) if kind == "ANKLE_PITCH" else (17.16, .5)
                 values[name] = kp if key == "kp" else kd
-            elif (mode == "knee_pitch" and kind != "KNEE_PITCH") or kind in held_hips.get(mode, ()):
+            elif (mode == "knee_pitch" and kind != "KNEE_PITCH") or kind in held_types.get(mode, ()):
                 values[name] = float(stand[name][key])
             else:
                 matches = ([v for pattern, v in original.items() if re.fullmatch(pattern, name)]

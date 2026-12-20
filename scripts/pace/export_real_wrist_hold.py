@@ -7,10 +7,11 @@ from pathlib import Path
 import numpy as np
 import torch
 from wrist_diagnostic import ROOT, WRISTS
+from experiment_utils import sdk_robot_name
 
 
-def export(directory, output):
-    sdk = ROOT.parent/'engineai_robotics_native_sdk/tools/sys_id/export_pace.py'
+def export(directory, output, sdk_root=None):
+    sdk = (sdk_root or ROOT.parent/'engineai_robotics_native_sdk')/'tools/sys_id/export_pace.py'
     spec = importlib.util.spec_from_file_location('sdk_pace_export', sdk)
     module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
     manifest, arrays, quality = module.load_recording(directory)
@@ -37,7 +38,7 @@ def export(directory, output):
         if not np.array_equal(a[:,[names.index(n) for n in manifest['joint_names']]],arrays[field]):
             raise ValueError('26-DoF export differs from validated 22-DoF data')
         arrays[field]=a
-    experiment=dict(physics_dt=float(manifest['sample_dt']),decimation=1,delay_mode='command',
+    experiment=dict(robot_name=sdk_robot_name(manifest), physics_dt=float(manifest['sample_dt']),decimation=1,delay_mode='command',
                     group='arms',duration=manifest['duration'],rest=manifest['rest'],ramp=manifest['ramp'],
                     f0=manifest['f0'],kp=torch.tensor(kp[0],dtype=torch.float32),kd=torch.tensor(kd[0],dtype=torch.float32),
                     source='real SDK phase 2; wrist hold, no amplitude rescaling',runtime_simulation=False)
@@ -59,4 +60,5 @@ def export(directory, output):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('recording',type=Path);parser.add_argument('--output',type=Path,required=True)
-    args=parser.parse_args();export(args.recording,args.output)
+    parser.add_argument('--sdk-root',type=Path)
+    args=parser.parse_args();export(args.recording,args.output,args.sdk_root)

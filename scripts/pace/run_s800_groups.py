@@ -19,7 +19,7 @@ def main():
     # torso 组已随 J12_TORSO_YAW 锁定而消失（见 docs/s800_single_part.md §8）
     parser.add_argument("--groups", nargs="+", choices=("legs", "arms"), default=["legs", "arms"])
     parser.add_argument("--delay_mode", choices=("command", "torque"), default="command")
-    parser.add_argument("--delay_steps", type=int, default=3,
+    parser.add_argument("--delay_steps", type=int, default=10,
                         help="**采集时**注入仿真的延时步数，写进数据的 gt.delay。")
     parser.add_argument("--fix_delay", type=int, default=None,
                         help="拟合时固定的延时步数。必须等于数据里的 gt.delay，"

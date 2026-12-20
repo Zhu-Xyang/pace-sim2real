@@ -11,9 +11,12 @@ import math
 import os
 import sys
 from pathlib import Path
-from experiment_utils import (build_joint_groups, select_groups, recording_name, configure_delay,
+from experiment_utils import (ARM_JOINT_TYPES, select_arm_sweep, default_anti_phase,
+                              configure_t800pro_hands,
+                              build_joint_groups, select_groups, recording_name, configure_delay,
                               actuator_metadata, validate_recording, validate_robot, freeze_unfitted_truth,
-                              expand_fit_bounds, select_leg_sweep, configure_s800_multirate, multirate_metadata)
+                              expand_fit_bounds, select_leg_sweep, configure_s800_multirate, multirate_metadata,
+                              configure_recording_clock, single_rate_metadata, convert_delay_units)
 
 from kit_startup import pace_kit_args
 
@@ -30,21 +33,23 @@ parser.add_argument("--task", type=str, default="Isaac-Pace-S800-v0", help="Name
 parser.add_argument("--data", type=str, help="数据路径；相对路径从 data/ 起算。")
 parser.add_argument("--wrist_hold", action="store_true",
                     help="26 DoF 真机手臂拟合：腕按记录增益保持，拟合/损失仅含10个肩肘关节。")
+parser.add_argument("--arm_sweep", choices=("all", *ARM_JOINT_TYPES), default="all",
+                    help="配合 --group arms 选择左右同一对肩或肘关节，默认整组。")
 parser.add_argument("--leg_sweep", choices=("all", "hips", "knee_ankle", "hip_pitch", "hip_roll", "hip_yaw", "knee_pitch", "ankle_pitch", "ankle_roll"), default="all",
                     help="配合 --group legs，仅优化指定腿部关节。")
-parser.add_argument("--anti_phase", action="store_true", help="读取并校验 T800 Pro 左右腿反相采集数据。")
+parser.add_argument("--anti_phase", action=argparse.BooleanOptionalAction, default=None, help="读取并校验 T800 Pro 左右腿反相采集数据。")
 parser.add_argument("--allow_partial_recording", action="store_true",
                     help="显式允许标记为 partial_diagnostic 的中止记录，仅用于诊断拟合。")
 parser.add_argument("--delay_mode", choices=("command", "torque"), default=None,
                     help="默认跟随录制元数据；分组新实验默认 command。")
-parser.add_argument("--s800_multirate", action="store_true",
-                    help="S800 real split legs: 1 kHz physics, 500 Hz PD, 200 Hz samples. --fix_delay in ms.")
-parser.add_argument("--input_delay_step_ms", type=int, choices=(1, 5),
-                    help="Delay units of --warm_start / --evaluate_params (5 for legacy S800, 1 for multirate).")
+parser.add_argument("--s800_multirate", "--multirate", action="store_true",
+                    help="Legacy 200 Hz S800 recordings only. Omit for all 500 Hz recordings.")
+parser.add_argument("--input_delay_step_ms", type=int, choices=(1, 2, 5),
+                    help="Delay units of --warm_start / --evaluate_params (2 for 500 Hz, 5 for legacy S800, 1 for multirate).")
 parser.add_argument("--preserve_unfitted_prior", action="store_true", help="容纳未拟合关节的 warm_start 值，避免被搜索边界截断。")
 parser.add_argument("--evaluate_params", type=Path, help="仅重放给定完整物理参数一次，不运行优化。")
 parser.add_argument("--fix_bias", type=float, default=None, help="固定所选拟合关节的编码器 bias（rad），从优化维度中移除。")
-parser.add_argument("--fix_delay", type=int, default=None, help="固定整数延时，不参与搜索。")
+parser.add_argument("--fix_delay", type=int, default=None, help="固定整数延时步数，500 Hz 下每步 2 ms，例如 5 步为 10 ms。")
 parser.add_argument("--freeze_unfitted_gt", action="store_true",
                     help="仅 sim-to-sim：未拟合组用记录真值冻结；本组仍从先验或 warm start 搜索。")
 parser.add_argument("--max_iterations", type=int, default=None)
@@ -81,16 +86,16 @@ AppLauncher.add_app_launcher_args(parser)
 # parse the arguments
 args_cli = parser.parse_args()
 if args_cli.s800_multirate:
-    if (args_cli.task != "Isaac-Pace-S800-v0" or args_cli.leg_sweep == "all"
+    if (args_cli.task != "Isaac-Pace-S800-v0"
             or args_cli.delay_mode == "command" or args_cli.wrist_hold):
-        parser.error("--s800_multirate requires S800 split-leg torque replay")
+        parser.error("--multirate is for legacy S800 200 Hz torque replay only. Omit it for 500 Hz.")
     if (args_cli.warm_start or args_cli.evaluate_params) and not args_cli.input_delay_step_ms:
         parser.error("Specify --input_delay_step_ms for input parameter vectors")
-    if args_cli.evaluate_params and args_cli.fix_delay is not None:
-        parser.error("Exact evaluation uses the delay in the supplied vector")
     args_cli.delay_mode = "torque"
-elif args_cli.input_delay_step_ms:
-    parser.error("--input_delay_step_ms requires --s800_multirate")
+if args_cli.evaluate_params and args_cli.fix_delay is not None:
+    parser.error("Exact evaluation uses the delay in the supplied vector")
+if args_cli.input_delay_step_ms and not (args_cli.warm_start or args_cli.evaluate_params):
+    parser.error("--input_delay_step_ms requires --warm_start or --evaluate_params")
 if not math.isfinite(args_cli.bounds_scale) or args_cli.bounds_scale < 1:
     parser.error("--bounds_scale 必须是 >=1 的有限数")
 if args_cli.floor_test and args_cli.bounds_scale != 1:
@@ -124,6 +129,8 @@ def main():
     if args_cli.max_iterations is not None and args_cli.max_iterations < 1:
         raise ValueError("max_iterations must be positive")
     active_groups, selected = select_groups(args_cli.group, env_cfg.sim2real.joint_order)
+    if args_cli.anti_phase is None and not args_cli.data:
+        args_cli.anti_phase = default_anti_phase(env_cfg.sim2real.robot_name == "t800pro_sim", args_cli.leg_sweep)
     if args_cli.anti_phase and (env_cfg.sim2real.robot_name != "t800pro_sim" or
                                 args_cli.leg_sweep not in ("hip_pitch", "knee_pitch")):
         raise ValueError("--anti_phase requires T800 Pro hip_pitch or knee_pitch")
@@ -134,41 +141,52 @@ def main():
             raise ValueError("Split leg fit requires an explicit --data path")
         selected = select_leg_sweep(env_cfg.sim2real.joint_order, args_cli.leg_sweep)
         active_groups = [args_cli.leg_sweep]
+    if args_cli.arm_sweep != "all":
+        if args_cli.group != "arms" or args_cli.wrist_hold:
+            raise ValueError("arm_sweep requires --group arms without --wrist_hold")
+        selected = select_arm_sweep(env_cfg.sim2real.joint_order, args_cli.arm_sweep)
+        active_groups = [args_cli.arm_sweep]
     group_label = "all" if active_groups is None else "_".join(active_groups)
     default_mode = "command" if active_groups or env_cfg.sim2real.robot_name == "t800pro_sim" else "torque"
     requested_mode = args_cli.delay_mode or default_mode
     default_data = (Path(env_cfg.sim2real.data_dir) if active_groups is None else
                     Path(env_cfg.sim2real.robot_name) / recording_name(
-                        args_cli.group, requested_mode, args_cli.leg_sweep, anti_phase=args_cli.anti_phase))
+                        args_cli.group, requested_mode, args_cli.leg_sweep, arm_sweep=args_cli.arm_sweep, anti_phase=args_cli.anti_phase))
     data_file = Path(args_cli.data) if args_cli.data else default_data
     if not data_file.is_absolute():
         data_file = project_root() / "data" / data_file
     data = torch.load(data_file, map_location="cpu", weights_only=True)
     validate_robot(data.get("experiment", {}), env_cfg.sim2real.robot_name)
+    hand_configuration = configure_t800pro_hands(env_cfg, data, wrist_diagnostic=args_cli.wrist_hold)
+    if env_cfg.sim2real.robot_name in ("s800_sim", "t800pro_sim"):
+        configure_recording_clock(env_cfg, data.get("experiment", {}))
     partial = data.get("quality", {}).get("partial_diagnostic", False)
     if partial:
         if not args_cli.allow_partial_recording:
             raise ValueError("Aborted recording: pass --allow_partial_recording for diagnostic fitting")
         print(f"[diagnostic] PARTIAL recording: {data.get('capture_status')}; "
               "contact not ruled out; results are not validated hardware parameters", flush=True)
+    if args_cli.arm_sweep != data.get("experiment", {}).get("arm_sweep", "all"):
+        raise ValueError("Requested arm_sweep differs from recording metadata")
     if args_cli.leg_sweep != "all":
         recorded = data.get("experiment", {})
-        if args_cli.anti_phase and not recorded.get("anti_phase", False):
-            raise ValueError("Expected an anti-phase recording")
+        if args_cli.anti_phase is not None and args_cli.anti_phase != recorded.get("anti_phase", False):
+            raise ValueError("Requested phase differs from recording metadata")
         recorded_mode = (recorded.get("joint_type") or recorded.get("leg_sweep", "")).lower()
         if recorded_mode != args_cli.leg_sweep:
             raise ValueError("Requested leg_sweep differs from recording metadata")
         if recorded.get("runtime_simulation") is False:
             if args_cli.freeze_unfitted_gt or args_cli.floor_test:
                 raise ValueError("Real split-leg data has no ground truth")
+    if args_cli.leg_sweep != "all" or (env_cfg.sim2real.robot_name == "t800pro_sim"
+                                       and args_cli.group == "arms" and not args_cli.wrist_hold):
+        recorded = data["experiment"]
         if data["joint_names"] != env_cfg.sim2real.joint_order:
-            raise ValueError("Split-leg recording joint order differs from model")
+            raise ValueError("Recording joint order differs from model")
         # Replay the actual experiment controller, not today's config defaults.
         for attr, key in (("stiffness", "kp"), ("damping", "kd")):
             setattr(env_cfg.scene.robot.actuators["joints"], attr,
                     {n: float(recorded[key][i]) for i, n in enumerate(data["joint_names"])})
-        env_cfg.sim.dt = recorded["physics_dt"]
-        env_cfg.decimation = recorded["decimation"]
     if args_cli.wrist_hold:
         if args_cli.group != "arms" or args_cli.floor_test or args_cli.freeze_unfitted_gt:
             raise ValueError("wrist_hold requires real-data --group arms, without GT options")
@@ -216,9 +234,12 @@ def main():
         env_cfg.scene.robot.spawn.articulation_props.enabled_self_collisions = data["experiment"]["self_collisions"]
     if args_cli.s800_multirate:
         configure_s800_multirate(env_cfg, data, mode)
-        print("[multirate]", multirate_metadata(), flush=True)
+        timing = multirate_metadata()
     elif env_cfg.decimation != 1:
         raise ValueError("PACE replay requires decimation=1")
+    else:
+        timing = single_rate_metadata(env_cfg.sim.dt, mode)
+    print("[timing]", timing, flush=True)
     # create environment
     env = gym.make(args_cli.task, cfg=env_cfg)
 
@@ -287,6 +308,9 @@ def main():
         modes = (("hips", "knee_ankle") if args_cli.leg_sweep in ("hips", "knee_ankle") else
                  ("hip_pitch", "hip_roll", "hip_yaw", "knee_pitch", "ankle_pitch", "ankle_roll"))
         groups.update({g: select_leg_sweep(joint_order, g) for g in modes})
+    if args_cli.arm_sweep != "all":
+        groups.pop("arms")
+        groups.update({g: select_arm_sweep(joint_order, g) for g in ARM_JOINT_TYPES})
     if args_cli.wrist_hold:
         groups["wrists"] = [i for i, n in enumerate(joint_order) if "WRIST" in n]
         groups["arms"] = selected
@@ -309,9 +333,8 @@ def main():
                 raise SystemExit(f"[group] {ws_path} 下没找到 mean_*.pt")
             ws_path = cands[-1]
         warm_start = torch.load(ws_path, map_location="cpu")
-        if args_cli.s800_multirate:
-            warm_start = warm_start.flatten().clone()
-            warm_start[-1] *= args_cli.input_delay_step_ms
+        if args_cli.fix_delay is None:
+            warm_start = convert_delay_units(warm_start.flatten(), args_cli.input_delay_step_ms, timing["delay_step_ms"])
         print(f"[group] warm_start = {ws_path}（{warm_start.numel()} 个参数）")
 
     if args_cli.wrist_hold and not args_cli.warm_start:
@@ -362,7 +385,8 @@ def main():
     # Rest/taper and heterogeneous chirps cannot use the old time-to-frequency labels.
     segment_edges = () if "experiment" in data else env_cfg.sim2real.cmaes.segment_edges_hz
     data["fit"] = {"groups": active_groups, "fitted_joints": selected,
-                   "leg_sweep": args_cli.leg_sweep, "partial_diagnostic": partial,
+                   "hand_configuration": hand_configuration,
+                   "leg_sweep": args_cli.leg_sweep, "arm_sweep": args_cli.arm_sweep, "partial_diagnostic": partial,
                    "wrist_hold": args_cli.wrist_hold,
                    "freeze_unfitted_gt": args_cli.freeze_unfitted_gt, "floor_test": args_cli.floor_test,
                    "data_file": str(data_file), "delay_mode": mode, "seed": args_cli.seed,
@@ -373,9 +397,8 @@ def main():
                    "sigma": env_cfg.sim2real.cmaes.sigma if args_cli.sigma is None else args_cli.sigma,
                    "usd_path": current.get("usd_path", getattr(env_cfg.scene.robot.spawn, "usd_path", None))}
 
-    if args_cli.s800_multirate:
-        data["fit"]["timing"] = multirate_metadata()
-        data["fit"]["input_delay_step_ms"] = args_cli.input_delay_step_ms
+    data["fit"]["timing"] = timing
+    data["fit"]["input_delay_step_ms"] = args_cli.input_delay_step_ms
     opt = CMAESOptimizer(
         bounds=bounds_params,
         groups=groups,
@@ -404,10 +427,9 @@ def main():
         evaluation_params = torch.load(args_cli.evaluate_params, map_location=env.unwrapped.device, weights_only=True).flatten()
         if evaluation_params.numel() != bounds_params.shape[0] or not torch.isfinite(evaluation_params).all():
             raise ValueError("Invalid evaluation parameter vector")
-        if args_cli.s800_multirate:
-            evaluation_params[-1] *= args_cli.input_delay_step_ms
-            if not 0 <= evaluation_params[-1] <= original_bounds[-1, 1]:
-                raise ValueError("Evaluation delay outside the 0..50 ms window")
+        evaluation_params = convert_delay_units(evaluation_params, args_cli.input_delay_step_ms, timing["delay_step_ms"])
+        if not 0 <= evaluation_params[-1] <= original_bounds[-1, 1]:
+            raise ValueError("Evaluation delay outside the parameter bounds")
         opt.sim_params[:] = evaluation_params.unsqueeze(0)
         print(f"[evaluation] Exact parameter replay: {args_cli.evaluate_params}; no optimization")
 
@@ -431,7 +453,8 @@ def main():
             if counter >= time_steps:
                 if args_cli.s800_multirate:
                     drive = articulation.actuators["joints"]
-                    if (drive.physics_ticks, drive.pd_ticks) != (5*time_steps, (5*time_steps+1)//2):
+                    ticks = env_cfg.decimation * time_steps
+                    if (drive.physics_ticks, drive.pd_ticks) != (ticks, (ticks+1)//2):
                         raise RuntimeError("Inconsistent multirate clock")
                     print(f"[multirate] physics={drive.physics_ticks} PD={drive.pd_ticks} samples={counter}")
                 print("[INFO]: Reached the end of the trajectory, exiting.")

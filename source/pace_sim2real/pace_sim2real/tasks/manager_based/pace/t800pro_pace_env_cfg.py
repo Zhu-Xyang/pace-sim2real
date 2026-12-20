@@ -24,7 +24,7 @@ class T800ProPaceEnvCfg(S800PaceEnvCfg):
 
     def __post_init__(self):
         super().__post_init__()
-        urdf = ASSET_DIR / "urdf/serial_t800pro_pace_22dof.urdf"
+        urdf = ASSET_DIR / "urdf/serial_t800pro_pace_22dof_no_hands.urdf"
         if not urdf.is_file() or not (ASSET_DIR / "motors.json").is_file():
             raise FileNotFoundError("Run python scripts/pace/prepare_t800pro.py first")
         joints = {j.get("name"): j.find("limit") for j in ET.parse(urdf).findall("joint")
@@ -35,7 +35,7 @@ class T800ProPaceEnvCfg(S800PaceEnvCfg):
         robot = self.scene.robot
         robot.spawn = sim_utils.UrdfFileCfg(
             asset_path=str(urdf),
-            usd_dir=str(ASSET_DIR / "usd_locked"),
+            usd_dir=str(ASSET_DIR / "usd_locked" / "no_hands"),
             fix_base=True,
             merge_fixed_joints=True,
             joint_drive=sim_utils.UrdfConverterCfg.JointDriveCfg(

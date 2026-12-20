@@ -8,7 +8,7 @@ It enables accurate actuator modeling and robust adaptation between simulation t
 
 ---
 
-[T800 Pro 分组扫频与仿真验证](docs/t800pro_single_part.md)
+[T800 Pro 与 S800 的 500 Hz Chirp 基线、SDK 交接及仿真验证](docs/t800pro_single_part.md)
 
 ## 🤖🐾 What is PACE?
 

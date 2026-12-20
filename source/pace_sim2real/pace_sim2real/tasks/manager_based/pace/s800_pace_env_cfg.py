@@ -140,7 +140,7 @@ S800_ACTUATOR_CFG = PaceDCMotorCfg(
         ".*ANKLE.*": 0.5, ".*SHOULDER.*": 0.5, ".*ELBOW_PITCH.*": 0.5,
         ".*ELBOW_YAW.*": 0.1,
     },
-    max_delay=10,  # max delay in simulation steps
+    max_delay=25,  # 50 ms at 500 Hz
 )
 
 @configclass
@@ -274,7 +274,7 @@ class S800PaceCfg(PaceCfg):
         self.bounds_params[3 * n:4 * n, 0] = -0.1
         self.bounds_params[3 * n:4 * n, 1] = 0.1  # bias between -0.1 - 0.1 [rad]
 
-        self.bounds_params[4 * n, 1] = 10.0  # delay between 0.0 - 10.0 [sim steps]
+        self.bounds_params[4 * n, 1] = 25.0  # 0..50 ms at 500 Hz
 
 # @configclass
 # class S800PaceSceneCfg(PaceSim2realSceneCfg):
@@ -332,8 +332,5 @@ class S800PaceEnvCfg(PaceSim2realEnvCfg):
         self.scene.robot.spawn.articulation_props.fix_root_link = True
 
         # robot sim and control settings
-        # self.sim.dt = 0.0025  # 400Hz simulation
-        # self.decimation = 1  # 400Hz control
-
-        self.sim.dt = 0.005  # 200Hz simulation
-        self.decimation = 1  # 200Hz control
+        self.sim.dt = 0.002  # 500 Hz Chirp, shared by S800 and T800 Pro
+        self.decimation = 1

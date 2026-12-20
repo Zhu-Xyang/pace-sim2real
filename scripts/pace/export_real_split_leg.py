@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import yaml
-from experiment_utils import select_leg_sweep
+from experiment_utils import select_leg_sweep, sdk_robot_name
 
 
 def export(directory, output, *, allow_partial=False, prefix_samples=None):
@@ -64,8 +64,8 @@ def export(directory, output, *, allow_partial=False, prefix_samples=None):
         count = len(rows)
         partial = True
     dt = float(manifest['sample_dt'])
-    if dt != .005:
-        raise ValueError('Expected 200 Hz recording')
+    if dt not in (.002, .005):
+        raise ValueError('Expected 500 Hz or legacy 200 Hz recording')
     stamps = rows[:, header.index('monotonic_s')]
     time = np.arange(count) * dt
     jitter = stamps - stamps[0] - time
@@ -99,7 +99,8 @@ def export(directory, output, *, allow_partial=False, prefix_samples=None):
                                'No trigger frame, no hardware sensor timestamps. Frozen dynamics are priors.',
                    source_sha256={n:hashlib.sha256((directory/n).read_bytes()).hexdigest()
                                   for n in ('raw.csv','trajectory.csv','experiment.yaml','status.yaml')})
-    experiment = dict(physics_dt=dt, decimation=1, delay_mode='command', group='legs', leg_sweep=mode,
+    experiment = dict(robot_name=sdk_robot_name(manifest), sample_dt=dt, anti_phase=manifest.get("anti_phase", False),
+                      physics_dt=dt, decimation=1, delay_mode='command', group='legs', leg_sweep=mode,
                       runtime_simulation=False, duration=manifest['duration'], rest=manifest['rest'],
                       ramp=manifest['ramp'], f0=manifest['f0'], source='SDK split-leg capture; actual prefix only')
     # Hardware limits remain in capture_manifest; not asserted equal to simulator limits.
