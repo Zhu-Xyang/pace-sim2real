@@ -1,0 +1,12 @@
+{
+  "frames": 390,
+  "max_abs_action_diff": 0.0,
+  "max_abs_ref_position_diff": 0.0,
+  "max_abs_ref_velocity_diff": 0.0,
+  "sha256": {
+    "model_29999.pt": "0171f04402996c53b406625cd4a333edc6af860b8c820d3c7e13eae312b81ff7",
+    "dance2_subject5_68600_76400_t800pro_23dof_50hz_adjusted.npz": "1a23c0fa5847f8fc9097046388b208cf13b1a74532017709668513d4f7c56d37",
+    "policy.onnx": "b80691d6ce782adc308ddd77babae9ee44d2df7d50df265ef186b949d915eedf",
+    "policy_sdk.onnx": "c3d197bd1265c5e29fa0720497280f574a3c78afa24e68cdd1bc5f982566700b"
+  }
+}

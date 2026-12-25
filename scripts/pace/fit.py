@@ -12,7 +12,7 @@ import os
 import sys
 from pathlib import Path
 from experiment_utils import (ARM_JOINT_TYPES, select_arm_sweep, default_anti_phase,
-                              configure_t800pro_hands,
+                              configure_t800pro_hands, fit_delay_override,
                               build_joint_groups, select_groups, recording_name, configure_delay,
                               actuator_metadata, validate_recording, validate_robot, freeze_unfitted_truth,
                               expand_fit_bounds, select_leg_sweep, configure_s800_multirate, multirate_metadata,
@@ -41,7 +41,7 @@ parser.add_argument("--anti_phase", action=argparse.BooleanOptionalAction, defau
 parser.add_argument("--allow_partial_recording", action="store_true",
                     help="显式允许标记为 partial_diagnostic 的中止记录，仅用于诊断拟合。")
 parser.add_argument("--delay_mode", choices=("command", "torque"), default=None,
-                    help="默认跟随录制元数据；分组新实验默认 command。")
+                    help="T800 Pro 真机默认 torque，其他记录默认跟随录制元数据。")
 parser.add_argument("--s800_multirate", "--multirate", action="store_true",
                     help="Legacy 200 Hz S800 recordings only. Omit for all 500 Hz recordings.")
 parser.add_argument("--input_delay_step_ms", type=int, choices=(1, 2, 5),
@@ -68,6 +68,9 @@ parser.add_argument("--sigma", type=float, default=None,
 parser.add_argument("--bounds_scale", type=float, default=1.0,
                     help="扩大本组连续参数 bounds：正参数下界除以该值、上界乘以该值；"
                          "bias 区间宽度乘以该值。>=1；delay 不变；默认 1 使用原配置。")
+parser.add_argument("--viscous_max", type=float, help="仅扩大拟合关节的黏性阻尼上界，保留原始初始均值。")
+parser.add_argument("--friction_max", type=float, help="仅扩大拟合关节的摩擦上界，保留原始初始均值。")
+parser.add_argument("--bias_max", type=float, help="仅扩大拟合关节的 Bias 搜索区间至 ±此值（rad）。")
 parser.add_argument("--epsilon", type=float, default=None,
                     help="覆盖 cfg 的提前停止判据（种群 (max-min)/min < epsilon 即判收敛）。"
                          "分组实验默认设 0 关闭提前停止，按指定迭代次数运行。")
@@ -98,7 +101,16 @@ if args_cli.input_delay_step_ms and not (args_cli.warm_start or args_cli.evaluat
     parser.error("--input_delay_step_ms requires --warm_start or --evaluate_params")
 if not math.isfinite(args_cli.bounds_scale) or args_cli.bounds_scale < 1:
     parser.error("--bounds_scale 必须是 >=1 的有限数")
-if args_cli.floor_test and args_cli.bounds_scale != 1:
+if args_cli.bias_max is not None:
+    if not math.isfinite(args_cli.bias_max) or args_cli.bias_max <= 0:
+        parser.error("--bias_max 须为正的有限数")
+    if args_cli.fix_bias is not None:
+        parser.error("--bias_max 与 --fix_bias 不能同时使用")
+explicit_limits = any(v is not None for v in (args_cli.viscous_max, args_cli.friction_max, args_cli.bias_max))
+if explicit_limits and args_cli.bounds_scale != 1:
+    parser.error("--viscous_max / --friction_max / --bias_max 不能与 --bounds_scale 扩大倍数同时使用")
+expanded_bounds = explicit_limits or args_cli.bounds_scale != 1
+if args_cli.floor_test and expanded_bounds:
     parser.error("--floor_test 不能与扩大 bounds 同时使用")
 
 # launch omniverse app
@@ -205,7 +217,8 @@ def main():
         _, selected = select_groups("arms", names)
         selected = [i for i in selected if names[i] not in WRISTS]
         print(f"[wrist_hold] 26 DoF; wrist Kp={float(recorded['kp'][wi[0]])}, Kd={float(recorded['kd'][wi[0]])}; fit 10 shoulder/elbow joints")
-    mode = args_cli.delay_mode or data.get("experiment", {}).get("delay_mode", default_mode)
+    delay_override = fit_delay_override(data, args_cli.delay_mode)
+    mode = delay_override or data.get("experiment", {}).get("delay_mode", default_mode)
     recorded_delay = data.get("gt", {}).get("delay")
     delay_setting = ("recorded truth (floor_test)" if args_cli.floor_test else
                      f"fixed {args_cli.fix_delay} steps" if args_cli.fix_delay is not None else
@@ -249,10 +262,12 @@ def main():
 
     # Create optimization
     original_bounds = env_cfg.sim2real.bounds_params.to(env.unwrapped.device).clone()
-    bounds_params = expand_fit_bounds(original_bounds, selected, args_cli.bounds_scale)
+    bounds_params = expand_fit_bounds(original_bounds, selected, args_cli.bounds_scale,
+                                      viscous_max=args_cli.viscous_max, friction_max=args_cli.friction_max,
+                                      bias_max=args_cli.bias_max)
     articulation = env.unwrapped.scene["robot"]
     joint_order = env_cfg.sim2real.joint_order
-    if args_cli.bounds_scale != 1:
+    if expanded_bounds:
         print(f"[bounds] scale={args_cli.bounds_scale:g}; 保留原 bounds 中点作为默认初始均值")
         for block, label in enumerate(("armature", "viscous", "friction", "bias")):
             for i in selected:
@@ -266,7 +281,7 @@ def main():
     current = actuator_metadata(env, env_cfg, sim_joint_ids, mode)
     validate_recording(data, joint_order, selected, current,
                        s800_multirate=args_cli.s800_multirate,
-                       allow_real_delay_override=args_cli.delay_mode is not None,
+                       allow_real_delay_override=delay_override is not None,
                        allow_fixture_contact=args_cli.allow_fixture_contact)
     print(f"[experiment] {data_file}, group={group_label}, delay={mode}, loss joints={len(selected)}")
     time_data = data["time"].to(env.unwrapped.device)
@@ -324,7 +339,7 @@ def main():
         print("[group] 未拟合参数来自 warm_start 或 bounds 中点；同一支链内未拟合关节仍参与动力学。")
 
     # Keep the physical initial mean comparable when widening the search domain.
-    warm_start = original_bounds.mean(dim=1).cpu() if args_cli.bounds_scale != 1 else None
+    warm_start = original_bounds.mean(dim=1).cpu() if expanded_bounds else None
     if args_cli.warm_start:
         ws_path = Path(args_cli.warm_start)
         if ws_path.is_dir():
@@ -393,6 +408,8 @@ def main():
                    "fix_bias": args_cli.fix_bias, "fix_delay": args_cli.fix_delay, "warm_start": args_cli.warm_start,
                    "preserve_unfitted_prior": args_cli.preserve_unfitted_prior,
                    "bounds_scale": args_cli.bounds_scale,
+                   "bias_max": args_cli.bias_max,
+                   "viscous_max": args_cli.viscous_max, "friction_max": args_cli.friction_max,
                    "original_bounds": original_bounds.cpu(),
                    "sigma": env_cfg.sim2real.cmaes.sigma if args_cli.sigma is None else args_cli.sigma,
                    "usd_path": current.get("usd_path", getattr(env_cfg.scene.robot.spawn, "usd_path", None))}

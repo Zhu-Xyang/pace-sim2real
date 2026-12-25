@@ -47,7 +47,7 @@ def find_latest_params(root: Path):
         num = int(m.group(1))
         if best is None or num > best[0]:
             best = (num, p)
-    return None if best is None else best[1], best[0]
+    return (None, None) if best is None else (best[1], best[0])
 
 # if no folder_name given, pick the most recent run folder for the robot
 if not folder_name:
@@ -61,19 +61,38 @@ if not folder_name:
 # now point log_dir at the chosen robot/run folder
 log_dir = log_dir / folder_name
 
-if mean_name is None:
-    params_path, params_num = find_latest_params(log_dir)
+latest_mean, params_num = find_latest_params(log_dir)
+checkpoint = log_dir / "best_checkpoint.pt"
+best_path = log_dir / "best_params.pt"
+if checkpoint.is_file():
+    record = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    sampled, trajectories = record["params"], record["trajectory"]
+    print(f"[best] generation={record['generation']} score={record['score']:.12g}")
 else:
-    params_path = log_dir / mean_name
-    params_num = int(_pattern.match(mean_name).group(1))
-    if not params_path.exists():
-        raise FileNotFoundError(f"Given params file {params_path} does not exist")
-if params_path is None:
-    raise FileNotFoundError(f"No mean_*.pt files found under {log_dir}")
-print(f"Latest params file: {params_path}")
+    sampled = torch.load(best_path, map_location="cpu", weights_only=True) if best_path.is_file() else None
+    trajectories = torch.load(log_dir / "best_trajectory.pt", map_location="cpu", weights_only=True)
 
-mean = torch.load(params_path)
-config = torch.load(log_dir / "config.pt")
+if mean_name is not None and mean_name not in ("best_checkpoint.pt", "best_params.pt"):
+    params_path = log_dir / mean_name
+    match = _pattern.fullmatch(mean_name)
+    if match:
+        params_num = int(match.group(1))
+    mean = torch.load(params_path, map_location="cpu", weights_only=True)
+    if mean_name == "last_best_params.pt":
+        sampled = mean
+        trajectories = torch.load(log_dir / "last_best_trajectory.pt", map_location="cpu", weights_only=True)
+    elif plot_trajectory and sampled is not None:
+        print("[plot] Explicit parameters apply to the table. The trajectory uses its own sampled bias.")
+elif sampled is not None:
+    params_path = checkpoint if checkpoint.is_file() else best_path
+    mean = sampled
+elif latest_mean is not None:
+    params_path = latest_mean
+    mean = torch.load(params_path, map_location="cpu", weights_only=True)
+else:
+    raise FileNotFoundError(f"No fitted parameters under {log_dir}")
+print(f"Parameters file: {params_path}")
+config = torch.load(log_dir / "config.pt", map_location="cpu", weights_only=True)
 
 joint_order = config["joint_order"]
 # Keep original indices: checkpoints and trajectories still contain all joints.
@@ -89,7 +108,6 @@ else:
         raise ValueError("Invalid fit.fitted_joints in config.pt")
     print(f"[plot] Showing {len(selected)}/{len(joint_order)} fitted joints; frozen joints are hidden.")
 print(f"[plot] Joints: {', '.join(joint_order[i] for i in selected)}")
-trajectories = torch.load(log_dir / "best_trajectory.pt")  # time x joints
 real_trajectories = config["dof_pos"]  # time x joints
 target_trajectories = config["des_dof_pos"]  # time x joints
 time = config["time"]  # time
@@ -99,11 +117,14 @@ print(f"Viscous friction params: {mean[len(joint_order):2 * len(joint_order)][se
 print(f"Static/dynamic friction params: {mean[2 * len(joint_order):3 * len(joint_order)][selected]}")
 print(f"Encoder bias params: {mean[3 * len(joint_order):4 * len(joint_order)][selected]}")
 print(f"Delay param: {mean[-1].item()}")
-encoder_bias = mean[3 * len(joint_order):4 * len(joint_order)]  # extract encoder bias
+trajectory_params = sampled if sampled is not None else mean
+encoder_bias = trajectory_params[3 * len(joint_order):4 * len(joint_order)]
 
 if plot_score:
     try:
-        progress = torch.load(log_dir / "progress.pt")
+        progress = torch.load(log_dir / "progress.pt", map_location="cpu", weights_only=True)
+        if params_num is None:
+            params_num = len(progress["scores_buffer"]) - 1
         print("Loaded optimization progress.")
     except FileNotFoundError:
         progress = None
@@ -115,8 +136,10 @@ if plot_score:
     plt.title("CMA-ES Score over Iterations")
     plt.xlabel("Iteration")
     plt.ylabel("Score")
-    data = torch.min(progress["scores_buffer"][:params_num + 1], dim=1).values.cpu().numpy()
-    plt.semilogy(data)
+    data = torch.min(progress["scores_buffer"][:params_num + 1], dim=1).values.cpu()
+    plt.semilogy(data.numpy(), label="Generation winner")
+    plt.semilogy(data.cummin(0).values.numpy(), label="Best so far")
+    plt.legend()
     plt.xlim(0, params_num)
     # plt.ylim(0, None)
     plt.grid()

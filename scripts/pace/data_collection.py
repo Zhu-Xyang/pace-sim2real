@@ -28,7 +28,7 @@ parser.add_argument("--num_envs", type=int, default=1, help="Number of environme
 # parser.add_argument("--task", type=str, default="Isaac-Pace-Anymal-D-v0", help="Name of the task.")
 parser.add_argument("--task", type=str, default="Isaac-Pace-S800-v0", help="Name of the task.")
 parser.add_argument("--min_frequency", type=float, default=0.1, help="Minimum frequency for the chirp signal in Hz.")
-parser.add_argument("--max_frequency", type=float, default=4.0, help="统一扫频上限 Hz；--grouped_sweep 开启时使用逐关节上限。")
+parser.add_argument("--max_frequency", type=float, default=4.0, help="统一扫频上限 Hz。T800 Pro 正向单扫支架 hip_pitch 最高 1.75 Hz，悬吊 hip_pitch 和 hip_yaw 最高 2 Hz，含分频模式。")
 parser.add_argument("--grouped_sweep", action=argparse.BooleanOptionalAction, default=False,
                     help="使用逐关节 3/6 Hz 上限，左右对应关节同频率；与 --group 的部位分组不同。")
 parser.add_argument("--duration", type=float, default=20.0, help="Duration of the chirp signal in seconds.")
@@ -69,7 +69,7 @@ parser.add_argument("--hip_pitch_hold", type=float, default=-0.8,
 # ── 支架障碍物（真机夹具）───────────────────────────────────────────────
 # 只在 data_collection 中加；fit 不建支架，所以接触过的数据默认拒收。
 parser.add_argument("--fixture", action=argparse.BooleanOptionalAction, default=False,
-                    help="在仿真中加入 S800 支架障碍物（默认占位尺寸，需按真机测量修改 JSON）。")
+                    help="加入共用的 S800 支架几何。T800 Pro 正向单扫 hip_pitch/hip_yaw 可直接使用。")
 parser.add_argument("--fixture_plan", type=Path, default=None,
                     help="支架几何 JSON；给出时自动启用，相对路径从当前目录起算。")
 parser.add_argument("--fixture_contact_threshold", type=float, default=1.0,
@@ -77,10 +77,9 @@ parser.add_argument("--fixture_contact_threshold", type=float, default=1.0,
 parser.add_argument("--fixture_reject_on_contact", action=argparse.BooleanOptionalAction, default=True,
                     help="接触超过阈值时把数据保存为 .rejected.pt（默认开）。")
 parser.add_argument("--fixture_joint_margin", type=float, default=0.01,
-                    help="实测支架方向约束的规划容差 [rad]：HIP_PITCH<=0、HIP_ROLL 只向外。"
-                         "实际跟踪再放宽 0.02 rad 后仍超限则拒收。")
+                    help="支架方向约束规划容差 [rad]，响应另加 0.02。T800 Pro 正向单扫髋俯仰及旋转均使用零容差。")
 parser.add_argument("--fixture_joint_check", action=argparse.BooleanOptionalAction, default=True,
-                    help="默认开启实测方向约束；关掉后可以故意让腿向后/向内摆，用来观察门槛/立柱碰撞。")
+                    help="支架方向检查。T800 Pro 正向单扫髋俯仰及旋转始终检查 HIP_PITCH<=0 和 HIP_ROLL 向外。")
 parser.add_argument("--seed", type=int, default=0, help="仿真环境随机种子。")
 parser.add_argument("--wrist_diagnostic", action="store_true",
                     help="使用 26 自由度资产（T800 Pro 带手版），四个 wrist 只保持零位；保存完整 PD 力矩诊断。")
@@ -129,6 +128,8 @@ from s800_fixture import (default_fixture_path, load_fixture_spec, add_fixture_t
                           summarize_contact, write_contact_csv)
 
 def main():
+    from s800_motion import T800PRO_FORWARD_HIPS, t800pro_hip_frequency_hz
+
     # parse configuration
     env_cfg = parse_env_cfg(
         args_cli.task, device=args_cli.device, num_envs=args_cli.num_envs
@@ -143,8 +144,9 @@ def main():
     robot_label = "T800 Pro" if t800pro else "S800"
     if t800pro:
         motors = json.loads((project_root() / "assets_robot/t800pro/motors.json").read_text())
-        if args_cli.fixture and not args_cli.fixture_plan:
-            raise ValueError("T800 Pro needs an explicit --fixture_plan instead of the S800 stand")
+        if args_cli.fixture and not args_cli.fixture_plan and (
+                args_cli.leg_sweep not in T800PRO_FORWARD_HIPS or args_cli.reversed_holder):
+            raise ValueError("Other T800 Pro fixture setups require an explicit --fixture_plan")
     if args_cli.arm_sweep != "all" and (args_cli.group != "arms" or args_cli.wrist_diagnostic
             or args_cli.trajectory_plan or args_cli.trajectory_profile == "clearance"):
         raise ValueError("arm_sweep requires --group arms without wrist_diagnostic, trajectory_plan or clearance")
@@ -274,6 +276,15 @@ def main():
             raise ValueError("Fixture collision logging requires --num_envs 1")
         spec_path = args_cli.fixture_plan or default_fixture_path()
         fixture_spec = load_fixture_spec(spec_path)
+        if t800pro and "base_height_m" in fixture_spec:
+            height = float(fixture_spec["base_height_m"])
+            if not math.isfinite(height) or height <= 0:
+                raise ValueError("Fixture base_height_m must be positive and finite")
+            state = env_cfg.scene.robot.init_state
+            state.pos = (*state.pos[:2], height)
+        if t800pro and spec_path.resolve() == default_fixture_path().resolve():
+            print("[fixture] WARNING: zero stance intersects the shared stand. "
+                  "This preview starts at the sweep center and does not validate SDK entry.", flush=True)
         fixture_prim_paths = add_fixture_to_scene(
             env_cfg.scene, fixture_spec, env_cfg.scene.robot.init_state.pos,
             env_cfg.scene.robot.init_state.rot)
@@ -419,7 +430,8 @@ def main():
         from s800_motion import split_leg_motion
         split_motion = split_leg_motion(
             joint_order, args_cli.leg_sweep, args_cli.hip_pitch_hold, reversed_holder=args_cli.reversed_holder,
-            knee_yaw_out=args_cli.knee_yaw_out, t800pro=t800pro, anti_phase=args_cli.anti_phase)
+            knee_yaw_out=args_cli.knee_yaw_out, t800pro=t800pro, anti_phase=args_cli.anti_phase,
+            fixture=fixture_requested)
         selected = split_motion[2]
         print(f"[leg_sweep] {args_cli.leg_sweep}; excited={[joint_order[i] for i in selected]}")
     gt_vector = torch.cat([x.flatten() for x in (armature, damping, friction, bias, time_lag)])
@@ -494,6 +506,13 @@ def main():
         f1_per_joint[:] = f1   # 关闭分组时退回全场统一 f1
 
     from s800_motion import nominal_motion, scaled_nominal_motion, choose_leg_motion
+    forward_hip = (t800pro and args_cli.leg_sweep in T800PRO_FORWARD_HIPS
+                   and not args_cli.reversed_holder and replay is None)
+    if forward_hip:
+        # Limit the active pair even when grouped_sweep would request 3/6 Hz.
+        cap = t800pro_hip_frequency_hz(args_cli.leg_sweep, fixture=fixture_requested)
+        f1_per_joint[:, selected] = f1_per_joint[:, selected].clamp_max(min(f1, cap))
+        print(f"[trajectory] forward hip sweep, f1={f1_per_joint[0, selected[0]].item():g} Hz")
     from s800_clearance import LegClearance, with_midpoints
     center, amplitude = nominal_motion(joint_order, hold_arms_outward=args_cli.group == "legs")
     if split_motion is not None:
@@ -560,11 +579,13 @@ def main():
     if t800pro:
         check_target_limits(commands, bias, articulation.data.joint_pos_limits[0, joint_ids], joint_order)
     fixture_joint_plan = None
-    if fixture_spec is not None and args_cli.fixture_joint_check:
+    check_direction = forward_hip or (fixture_spec is not None and args_cli.fixture_joint_check)
+    if check_direction:
         fixture_joint_plan = fixture_joint_limit_violation(
-            commands, joint_order, args_cli.fixture_joint_margin)
+            commands + bias if forward_hip else commands, joint_order,
+            0. if forward_hip else args_cli.fixture_joint_margin)
         if not fixture_joint_plan["passed"]:
-            raise ValueError("Planned trajectory violates measured stand joint ranges: "
+            raise ValueError("Planned trajectory violates stand direction constraints: "
                              f"{fixture_joint_plan}")
         print(f"[fixture] planned joint ranges passed: {fixture_joint_plan['joints']}", flush=True)
     if checker is not None:
@@ -680,13 +701,14 @@ def main():
         metadata["actual_clearance"] = actual_report
         print(f"[clearance] actual={actual_report}", flush=True)
     fixture_joint_actual = None
-    if fixture_spec is not None and args_cli.fixture_joint_check:
-        # dof_pos_buffer is encoder reading minus injected bias, i.e. the same space
-        # as the commanded targets. Give tracking a separate 0.02 rad tolerance.
-        actual_q = torch.cat([dof_pos_buffer, articulation.data.joint_pos[:, joint_ids] - bias],
-                             dim=0).cpu().numpy()
+    if check_direction:
+        # Forward hip sweeps use physical positions and zero backward tolerance,
+        # including the final post-step state, even without fixture geometry.
+        actual_q = physical_positions if forward_hip else torch.cat(
+            [dof_pos_buffer, articulation.data.joint_pos[:, joint_ids] - bias], dim=0).cpu().numpy()
         fixture_joint_actual = fixture_joint_limit_violation(
-            actual_q, joint_order, args_cli.fixture_joint_margin + .02)
+            actual_q, joint_order, 0. if forward_hip else args_cli.fixture_joint_margin + .02)
+        metadata["actual_fixture_joint_ranges"] = fixture_joint_actual
         if not fixture_joint_actual["passed"]:
             print(f"[fixture] ACTUAL joint range exceeded: {fixture_joint_actual['worst']}", flush=True)
     fixture_summary = None
@@ -698,6 +720,9 @@ def main():
         fixture_summary["reject_on_contact"] = args_cli.fixture_reject_on_contact
         fixture_summary["planned_joint_ranges"] = fixture_joint_plan
         fixture_summary["actual_joint_ranges"] = fixture_joint_actual
+        if t800pro:
+            fixture_summary["entry_validated"] = False
+            fixture_summary["start_pose"] = "recorded" if replay is not None else "sweep_center"
         metadata["fixture"] = fixture_summary
         if fixture_summary["contact_detected"]:
             print(f"[fixture] CONTACT detected: max={fixture_summary['max_force_N']:.3f} N, "
@@ -760,6 +785,9 @@ def main():
             "limitations": "Sampled URDF visual/collision box envelopes; cross-leg/ground/leg-limits only, not continuous or whole-body certification. Fixture contact is reported by the simulator, not certified against the real stand."}
     if t800pro:
         plan["hand_configuration"] = hand_configuration
+        plan["f1_per_joint"] = metadata["f1_per_joint"].tolist()
+        plan["planned_joint_ranges"] = fixture_joint_plan
+        plan["actual_joint_ranges"] = fixture_joint_actual
     output.with_suffix(".trajectory.json").write_text(json.dumps(plan, indent=2))
     torque_data = {}
     if wrist_diagnostic:

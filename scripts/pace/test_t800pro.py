@@ -14,12 +14,24 @@ from experiment_utils import (ARM_JOINT_TYPES, select_arm_sweep, LEG_JOINT_TYPES
 from hip_hold_gains import apply_stand_holds
 from prepare_t800pro import DEFAULT_SOURCE, OUTPUT
 from s800_clearance import LegClearance
-from s800_motion import apply_t800pro_elbows, hold_standing_legs, nominal_motion, split_leg_motion
-from experiment_utils import configure_t800pro_hands
+from s800_motion import (T800PRO_HIP_FREQUENCY_HZ, apply_t800pro_elbows,
+                         hold_standing_legs, nominal_motion, split_leg_motion, t800pro_hip_frequency_hz)
+from s800_fixture import fixture_joint_limit_violation
+from experiment_utils import configure_t800pro_hands, fit_delay_override
 from wrist_diagnostic import WRISTS, configure
 
 
 class SweepTests(unittest.TestCase):
+    def test_real_t800pro_fit_defaults_to_torque(self):
+        record = dict(robot_name="t800pro_sim", runtime_simulation=False, delay_mode="command")
+        data = dict(experiment=record)
+        self.assertEqual(fit_delay_override(data, None), "torque")
+        self.assertEqual(fit_delay_override(data, "command"), "command")
+        self.assertEqual(record["delay_mode"], "command")
+        self.assertIsNone(fit_delay_override(dict(data, gt={}), None))
+        for change in (dict(runtime_simulation=True), dict(runtime_simulation=None), dict(robot_name="s800_sim")):
+            self.assertIsNone(fit_delay_override(dict(experiment={**record, **change}), None))
+
     def test_baseline_clock_and_waveform(self):
         t, q = group_chirp(.002, 20., 1., 2., .1, torch.tensor([4., 6.]),
                            torch.tensor([0., .37]), torch.tensor([.5, .27]), [0, 1])
@@ -34,7 +46,7 @@ class SweepTests(unittest.TestCase):
         np.testing.assert_allclose(q[500:-500,1].numpy(), ref, atol=1e-7, rtol=0)
 
     def test_anti_phase_changes_only_right_excitation(self):
-        for mode, center, amplitude in (("hip_pitch", 0., .5), ("knee_pitch", 1.925, .4)):
+        for mode, center, amplitude in (("hip_pitch", -.40, .18), ("knee_pitch", 1.925, .4)):
             names = ["J09_KNEE_PITCH_R", "J00_HIP_PITCH_L", "J03_KNEE_PITCH_L", "J06_HIP_PITCH_R"]
             c, a, selected = split_leg_motion(names, mode, t800pro=True, anti_phase=True)
             original, same_phase, indices = split_leg_motion(names, mode, t800pro=True, anti_phase=False)
@@ -163,7 +175,7 @@ class ModelTests(unittest.TestCase):
                     c, a, selected = split_leg_motion(self.names, mode, t800pro=True)
                     if mode == "hip_yaw":
                         torch.testing.assert_close(c[[1, 7]], torch.tensor([.35, -.35]))
-                        torch.testing.assert_close(a[selected], torch.tensor([.56, -.56]))
+                        torch.testing.assert_close(a[selected], torch.tensor([.28, -.28]))
                         _, old, pair = split_leg_motion(self.names, mode)
                         torch.testing.assert_close(old[pair], torch.tensor([.70, -.70]))
                     filename = recording_name("legs", "command", mode, anti_phase=mode == "hip_pitch")
@@ -185,6 +197,43 @@ class ModelTests(unittest.TestCase):
             select_arm_sweep(self.names[:-1], "elbow_yaw")
         with self.assertRaises(ValueError):
             recording_name("legs", "command", arm_sweep="shoulder_pitch")
+
+    def test_forward_hip_retests(self):
+        for mode, anti_phase, speed in (("hip_pitch", True, 2.1), ("hip_pitch", False, 2.1),
+                                       ("hip_yaw", False, 3.3)):
+            with self.subTest(mode=mode, anti_phase=anti_phase):
+                c, a, selected = split_leg_motion(self.names, mode, t800pro=True, anti_phase=anti_phase)
+                f1 = torch.full((1, 22), T800PRO_HIP_FREQUENCY_HZ)
+                _, q = group_chirp(.002, 20., 1., 2., .1, f1, c, a, selected)
+                self.assertTrue(fixture_joint_limit_violation(q, self.names)["passed"])
+                self.assertLess(float(q[:, [0, 6]].max()), -.17)
+                self.assertFalse(q[:, [3, 9]].any())
+                self.assertLess(float(q[:, selected].diff(dim=0).abs().max()) / .002, speed)
+                torch.testing.assert_close(q[[0, -1]], c.repeat(2, 1))
+
+    def test_fixture_hip_pitch_return_and_suspended_ankles(self):
+        c, a, pair = split_leg_motion(self.names, "hip_pitch", t800pro=True, fixture=True)
+        torch.testing.assert_close(c[:6], torch.tensor([-.45, .42, 0., 0., 0., 0.]))
+        torch.testing.assert_close(c[6:12], torch.tensor([-.45, -.42, 0., 0., 0., 0.]))
+        torch.testing.assert_close(a[pair], torch.tensor([.11, .11]))
+        cap = t800pro_hip_frequency_hz("hip_pitch", fixture=True)
+        self.assertEqual(cap, 1.75)
+        self.assertEqual(t800pro_hip_frequency_hz("hip_pitch", fixture=False), 2.)
+        self.assertEqual(t800pro_hip_frequency_hz("hip_yaw", fixture=True), 2.)
+        f1 = torch.full((1, 22), 4.)
+        f1[:, pair] = cap
+        _, q = group_chirp(.002, 20., 1., 2., .1, f1, c, a, pair)
+        torch.testing.assert_close(q[:, pair[0]], q[:, pair[1]])
+        self.assertAlmostEqual(float(q[:, pair].min()), -.56, places=5)
+        self.assertAlmostEqual(float(q[:, pair].max()), -.34, places=5)
+        self.assertLess(float(q[:, pair].diff(dim=0).abs().max()) / .002, 1.11)
+        torch.testing.assert_close(q[[0, -1]], c.repeat(2, 1))
+        self.assertTrue(fixture_joint_limit_violation(q, self.names)["passed"])
+        with self.assertRaisesRegex(ValueError, "anti_phase"):
+            split_leg_motion(self.names, "hip_pitch", t800pro=True, fixture=True, anti_phase=True)
+        for mode in ("ankle_pitch", "ankle_roll"):
+            center, _, _ = split_leg_motion(self.names, mode, t800pro=True)
+            torch.testing.assert_close(center[[0, 1, 3, 6, 7, 9]], torch.tensor([0., .15, 0., 0., -.15, 0.]))
 
     def test_arm_sweeps_follow_pd_stand(self):
         import yaml
@@ -227,3 +276,84 @@ class ModelTests(unittest.TestCase):
         self.assertIn("serial_t800pro_pace_26dof", robot.spawn.asset_path)
         self.assertEqual(cfg.sim2real.joint_order, sorted(self.names + list(WRISTS)))
         self.assertEqual(robot.actuators["wrists"].velocity_limit, dict.fromkeys(WRISTS, 1.))
+
+
+class TestPerSideFim(unittest.TestCase):
+    def test_side_projection_and_joint_audit(self):
+        from collections import defaultdict
+        from t800pro_fim import compare_sides
+
+        for dim in (3, 4):
+            j = np.zeros((40, dim * 2))
+            # Opposite encoders have no signal in this block diagonal case.
+            for side in (0, 1):
+                j[side::2, side::2] = np.eye(20, dim) * (side + 1)
+            for coupling in (0., 0.5):
+                j[1::2, 0] = coupling * j[1::2, 1]
+                tables = defaultdict(list)
+                compare_sides(tables, dict(step_factor=1., mode='fixed_0'), j, j, ['central'] * (dim * 2))
+                self.assertEqual([r['dim'] for r in tables['summary']], [dim, dim])
+                self.assertEqual(tables['joint_summary'][0]['dim'], 2 * dim)
+                self.assertEqual(len(tables['matrices']), 2 * dim**2)
+                self.assertEqual(len(tables['joint_matrices']), (2 * dim)**2)
+                for r in tables['columns']:
+                    self.assertTrue(r['closest'].endswith(r['side']))
+                    self.assertAlmostEqual(r['conditional_info'], (1 if r['side'] == 'L' else 4) / 20)
+                cross = max(r['max_abs_cosine'] for r in tables['cross_side'])
+                self.assertAlmostEqual(cross, np.sqrt(.5) if coupling else 0.)
+                if not coupling:
+                    for r in tables['cross_side']:
+                        self.assertAlmostEqual(r['joint_equiv_deg'], r['single_deg'])
+
+
+class TestYawReferenceDesign(unittest.TestCase):
+    def test_budget_and_smooth_edges(self):
+        from t800pro_idtd import budget, population, waves, DT, REST, N
+        t = np.arange(N)*DT
+        gate = .5-.5*np.cos(np.pi*np.minimum(t,t[-1]-t).clip(0,2)/2)
+        chirp = .28*gate*np.sin(2*np.pi*(.1*t+1.9*t*t/40))
+        base = np.pad(chirp, REST).astype(np.float32)
+        knots = population(12, 331)
+        np.testing.assert_array_equal(knots, population(12, 331))
+        x, scale = waves(knots, base)
+        self.assertTrue((scale <= 1).all())
+        self.assertTrue((budget(x) <= budget(base)+1e-6).all())
+        self.assertEqual(x.shape, (12,11000))
+        self.assertFalse(x[:,:REST+1].any() or x[:,-REST-1:].any())
+
+    def test_segment_coverage_vs_full_information(self):
+        from t800pro_idtd import stats
+        block = np.eye(4)
+        j = np.tile(block, (2, 4, 1))
+        j[:,4:,1] += j[:,4:,2]
+        info, cosine, coverage = stats(j)
+        np.testing.assert_allclose(coverage, 1.)
+        np.testing.assert_allclose(cosine, .75/np.sqrt(1.75))
+        np.testing.assert_allclose(info[:,0], .25)
+        self.assertTrue((info[:,2] < .25).all())
+
+    def test_hip_gain_override_follows_mapping_and_keeps_controls(self):
+        from t800pro_fim import apply_reference_gains
+        order = torch.tensor([1, 3, 0, 2])
+        owners = torch.tensor([0, 0, 1, 1, 2, 2])
+        pd = torch.tensor([[25., 1.], [25., 1.], [21., .7]])
+        drive = SimpleNamespace(stiffness=torch.tensor([[77., 25., 88., 25.]]).repeat(6, 1),
+                                damping=torch.tensor([[5., 1., 6., 1.]]).repeat(6, 1))
+        apply_reference_gains(drive, order, torch.tensor([2, 3]), owners, pd)
+        for k, gains in enumerate((drive.stiffness, drive.damping)):
+            torch.testing.assert_close(gains[:, 1], pd[owners, k])
+            torch.testing.assert_close(gains[:, 3], pd[owners, k])
+            torch.testing.assert_close(gains[:, ::2], gains[:1, ::2].expand(6, 2))
+        with self.assertRaises(ValueError):
+            apply_reference_gains(drive, order, torch.tensor([2, 3]), owners, -pd)
+
+    def test_joint_selection_excludes_control_and_excess_motion(self):
+        from t800pro_idtd import choose_joint
+        s = dict(score=np.tile([0.,1.,9.,99.,99.,2.,0.,0.], (5,1)),
+                 peaks=np.ones((8,2)), error=np.ones(8), ratio=np.ones((5,8,2,4)))
+        s['peaks'][2,1] = 1.01
+        self.assertEqual(choose_joint(s),5)
+        s['peaks'][2,1] = 1.
+        self.assertEqual(choose_joint(s),2)
+        s['ratio'][4,2,1,3] = .99
+        self.assertEqual(choose_joint(s),5)

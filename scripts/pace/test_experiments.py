@@ -92,6 +92,35 @@ class ExperimentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 expand_fit_bounds(bounds, [1], invalid)
 
+    def test_selected_viscous_and_friction_upper_bounds(self):
+        bounds = torch.tensor([[.05, .5]] * 22 + [[0., 3.]] * 22 + [[0., 4.15]] * 22
+                              + [[-.1, .1]] * 22 + [[0., 25.]])
+        expected = bounds.clone()
+        expected[[25, 31], 1] = 5.
+        expected[[47, 53], 1] = 8.
+        result = expand_fit_bounds(bounds, [3, 9], 1., viscous_max=5., friction_max=8.)
+        self.assertTrue(torch.equal(result, expected))
+        self.assertEqual((result != bounds).sum().item(), 4)
+        for upper in (2., float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                expand_fit_bounds(bounds, [3, 9], 1., viscous_max=upper)
+        with self.assertRaises(ValueError):
+            expand_fit_bounds(bounds, [3, 9], 2., friction_max=8.)
+
+    def test_wider_bias_only_changes_selected_bias_rows(self):
+        bounds = torch.tensor([[.05, .5]] * 22 + [[0., 3.]] * 22 + [[0., 4.15]] * 22
+                              + [[-.1, .1]] * 22 + [[0., 25.]])
+        for pair, limits in [([3, 9], dict(viscous_max=5., friction_max=8.)), ([14, 19], {})]:
+            expected = expand_fit_bounds(bounds, pair, 1., **limits)
+            expected[[66 + i for i in pair]] = torch.tensor([-.2, .2])
+            result = expand_fit_bounds(bounds, pair, 1., bias_max=.2, **limits)
+            self.assertTrue(torch.equal(result, expected))
+        for invalid in (0., -.2, .09, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                expand_fit_bounds(bounds, [3, 9], 1., bias_max=invalid)
+        with self.assertRaises(ValueError):
+            expand_fit_bounds(bounds, [3, 9], 2., bias_max=.2)
+
     def test_plot_table_uses_snapshot_truth_instead_of_manual_constants(self):
         import csv
         path = ROOT / "scripts/pace/plot_trajectory.py"
@@ -381,6 +410,55 @@ class ExperimentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fixture"):
             validate_recording(data, names, [0], current)
         validate_recording(data, names, [0], current, allow_fixture_contact=True)
+
+    def test_historical_best_survives_ties_regression_and_early_stop(self):
+        path = ROOT / "source/pace_sim2real/pace_sim2real/optim/cma_es.py"
+        spec = importlib.util.spec_from_file_location("pace_history_test", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        for interval, early in [(0, False), (3, True)]:
+            with self.subTest(interval=interval), tempfile.TemporaryDirectory() as directory:
+                data = dict(dof_pos=torch.zeros(2, 1), des_dof_pos=torch.zeros(2, 1), time=torch.arange(2))
+                opt = module.CMAESOptimizer(torch.tensor([[0., 1.]] * 5), 4, directory, ["joint"],
+                                            10 if early else 4, data, "cpu", segment_edges_hz=(),
+                                            epsilon=0.01 if early else None, save_interval=interval,
+                                            save_optimization_process=True)
+                self.addCleanup(opt.close)
+                run = Path(opt.writer.log_dir)
+                def read(name):
+                    return torch.load(run / (name + ".pt"), weights_only=True)
+                for gen, values in enumerate(([2., 3., 4., 5.], [3., 4., 1., 5.],
+                                              [1., 2., 3., 4.], [6., 6., 6., 6.]), 1):
+                    # Exact residuals even on a tie. Distinct params identify each generation.
+                    opt.sim_params[:, opt.bias_idx] = 0
+                    opt.sim_params[:, 0] = gen / 8
+                    for _ in range(2):
+                        opt.tell(torch.tensor(values)[:, None], torch.zeros(4, 1))
+                    winner = values.index(min(values))
+                    params = opt.sim_params[winner].clone()
+                    traj = opt.sim_dof_pos_buffer[winner].clone()
+                    if gen <= 2:
+                        expected, expected_traj = params, traj
+                    opt.evolve()
+                    self.assertEqual(opt.finished(), gen == 4)
+                    record = read("best_checkpoint")
+                    self.assertEqual(record["generation"], min(gen, 2))
+                    self.assertEqual(record["population_index"], 0 if gen == 1 else 2)
+                    self.assertEqual(record["score"], 4. if gen == 1 else 1.)
+                    torch.testing.assert_close(record["params"], expected)
+                    torch.testing.assert_close(record["trajectory"], expected_traj)
+                    torch.testing.assert_close(read("best_params"), expected)
+                    torch.testing.assert_close(read("best_trajectory"), expected_traj)
+                    torch.testing.assert_close(opt._last_best_params, params)
+                torch.testing.assert_close(read("last_best_params"), params)
+                torch.testing.assert_close(read("last_best_trajectory"), traj)
+                self.assertTrue((run / "mean_003.pt").exists())
+                self.assertEqual(read("progress")["scores_buffer"][:4].min().item(), 1.)
+                opt.scores_counter = 1
+                opt.scores[0] = float("nan")
+                with self.assertRaises(FloatingPointError):
+                    opt.evolve()
+                self.assertEqual(read("best_checkpoint")["generation"], 2)
 
     def test_optimizer_loss_mask_freezing_and_checkpoint_pair(self):
         path = ROOT / "source/pace_sim2real/pace_sim2real/optim/cma_es.py"

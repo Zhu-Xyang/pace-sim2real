@@ -1,0 +1,7 @@
+mode,phase,hits,hip_mm,hip_link,hip_part,hip_s,distal_mm,distal_link,distal_part,distal_s
+COLLISION,zero,1,-4.981,LINK_HIP_YAW_L_0,column,0.0,-21.639,LINK_ANKLE_ROLL_L_0,base_center,0.0
+COLLISION,transfer,16,-4.981,LINK_HIP_YAW_L_0,column,0.0,-21.639,LINK_ANKLE_ROLL_L_0,base_center,0.0
+COLLISION,ready,0,10.078,LINK_HIP_PITCH_L_0,column,2.5,140.628,LINK_KNEE_PITCH_L_0,column,2.5
+VISUAL,zero,1,-0.478,LINK_HIP_YAW_L_0,column,0.0,-21.639,LINK_ANKLE_ROLL_L_0,base_center,0.0
+VISUAL,transfer,14,-0.478,LINK_HIP_YAW_L_0,column,0.0,-21.639,LINK_ANKLE_ROLL_L_0,base_center,0.0
+VISUAL,ready,0,8.398,LINK_HIP_PITCH_R_0,column,2.5,137.109,LINK_KNEE_PITCH_L_0,column,2.5

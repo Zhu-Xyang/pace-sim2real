@@ -247,11 +247,23 @@ python scripts/pace/fit.py --headless --task=Isaac-Pace-S800-v0 \
 logs/pace/s800_sim/<YY_MM_DD_HH-MM-SS>/
 ├── config.pt            # bounds / joint_order / 本轮拟合用的 dof_pos,des_dof_pos,time
 ├── mean_<iter>.pt       # 每 save_interval(=25) 代一次，89 维物理量纲向量
-├── best_trajectory.pt   # 该代最优个体的仿真轨迹 (T × 22)
+├── best_checkpoint.pt   # 历史最低损失个体，参数与轨迹一起原子保存
+├── best_params.pt       # 历史最优参数，物理量纲
+├── best_trajectory.pt   # 与 best_params.pt 对应的仿真轨迹 (T × 22)
+├── last_best_params.pt  # 正常结束时末代最优个体的参数
+├── last_best_trajectory.pt  # 对应的末代轨迹
 └── events.out.tfevents.*  # TensorBoard
 ```
 
-`mean_*.pt` 的布局与 3.1 的表一致，可以直接被 `--warm_start` 和 `plot_trajectory.py` 读取。
+每代完成时，只要损失严格下降就立即写入历史最优结果，不受 `save_interval` 限制。同分保留首次出现的解。
+`best_checkpoint.pt` 包含 `params`、`trajectory`、`score`、从 1 开始的 `generation` 和从 0 开始的
+`population_index`。运行中或意外中断后优先读取这个文件，两个独立导出的张量可能尚未同时更新。
+TensorBoard 的 `0_Episode/score` 保留逐代最优分数，`0_Episode/best_so_far` 记录历史最低值。
+
+`plot_trajectory.py` 默认使用同一候选的参数和轨迹。旧记录没有合并文件时，优先读取原有的
+`best_params.pt` 和 `best_trajectory.pt`，该组合可能仅代表末代。旧文件不会自动转换。
+`mean_*.pt` 仍保存 CMA 分布均值。给 `--warm_start` 传目录仍选最新均值，若需历史最优解请传
+`best_params.pt` 的完整路径。
 
 #### 3.5 怎么判断一轮拟合好不好
 

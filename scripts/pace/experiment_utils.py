@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 
 
-def expand_fit_bounds(bounds, selected, factor):
+def expand_fit_bounds(bounds, selected, factor, *, viscous_max=None, friction_max=None, bias_max=None):
     """Expand selected continuous parameters; leave frozen joints and delay intact."""
     if not math.isfinite(factor) or factor < 1:
         raise ValueError("bounds_scale must be finite and >= 1")
@@ -15,6 +15,23 @@ def expand_fit_bounds(bounds, selected, factor):
     if bounds.shape != (4 * n + 1, 2) or not selected or any(i < 0 or i >= n for i in selected):
         raise ValueError("Invalid bounds shape or selected joints")
     result = bounds.clone()
+    if any(v is not None for v in (viscous_max, friction_max, bias_max)):
+        if factor != 1:
+            raise ValueError("Use either bounds_scale or explicit upper bounds")
+        for block, upper in ((1, viscous_max), (2, friction_max)):
+            if upper is None:
+                continue
+            idx = [block * n + i for i in selected]
+            if not math.isfinite(upper) or (bounds[idx, 1] > upper).any():
+                raise ValueError("Upper bounds must be finite and cannot narrow the search")
+            result[idx, 1] = upper
+        if bias_max is not None:
+            idx = [3 * n + i for i in selected]
+            if not math.isfinite(bias_max) or bias_max <= 0 or (bounds[idx].abs() > bias_max).any():
+                raise ValueError("bias_max must be positive, finite and contain the original bias interval")
+            result[idx, 0] = -bias_max
+            result[idx, 1] = bias_max
+        return result
     for block in range(4):
         idx = torch.tensor([block * n + i for i in selected], device=bounds.device)
         if block < 3:
@@ -167,6 +184,17 @@ def select_leg_sweep(joint_order, mode):
     if len(selected) != len(expected) or {joint_order[i][4:] for i in selected} != expected:
         raise ValueError("Leg sweep requires exactly one left/right joint per selected type")
     return selected
+
+
+def fit_delay_override(data, requested):
+    """Select the real T800 Pro baseline without changing the recorded model."""
+    if requested is not None:
+        return requested
+    record = data.get("experiment", {})
+    if (record.get("robot_name") == "t800pro_sim"
+            and record.get("runtime_simulation") is False and "gt" not in data):
+        return "torque"
+    return None
 
 
 def configure_delay(env_cfg, mode):

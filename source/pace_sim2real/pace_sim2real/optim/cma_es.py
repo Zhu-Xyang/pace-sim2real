@@ -11,6 +11,18 @@ from torch.utils.tensorboard import SummaryWriter as TensorboardSummaryWriter
 from datetime import datetime
 import os
 
+
+def _atomic_save(value, path):
+    """Only expose a fully serialized checkpoint to readers of a live run."""
+    tmp = path + ".tmp"
+    try:
+        torch.save(value, tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 class CMAESOptimizer:
     def __init__(self, bounds, population_size, log_dir, joint_order, max_iteration, data, device, epsilon=None, sigma=0.5, save_interval=10, save_optimization_process=False, segment_edges_hz=(0.1, 4.0), sweep_kind="linear", groups=None, active_groups=None, warm_start=None, opt_delay=True, loss_joints=None, seed=0, fixed_bias=None):
 
@@ -43,6 +55,8 @@ class CMAESOptimizer:
 
         self.scores_counter = 0
         self.iteration_counter = 0
+        self.best_score = math.inf
+        self.best_generation = None
 
         self.scores = torch.zeros(population_size, device=device)
         self.scores_buffer = torch.zeros((max_iteration, population_size), device=device)
@@ -188,13 +202,22 @@ class CMAESOptimizer:
         return min(seg, self.seg_scores.shape[1] - 1)
 
     def evolve(self):
+        if not self.scores_counter:
+            raise RuntimeError("Cannot evolve without trajectory samples")
         self.scores /= self.scores_counter
+        if not torch.isfinite(self.scores).all():
+            raise FloatingPointError(f"Non-finite CMA-ES score at generation {self.iteration_counter + 1}")
         self.scores_buffer[self.iteration_counter, :] = self.scores
         if self.save_optimization_process:
             self.sim_params_buffer[self.iteration_counter, :, :] = self.sim_params
         best = int(torch.argmin(self.scores))
         self._last_best_params = self.sim_params[best].detach().cpu().clone()
         self._last_best_trajectory = self.sim_dof_pos_buffer[best].detach().cpu().clone()
+        # Keep the per-generation winner for existing callers and diagnostics.
+        # Publish improvements immediately, even between periodic mean saves.
+        score = self.scores[best].item()
+        if score < self.best_score:
+            self._save_improvement(score, best)
         solutions = []
         for i in range(self.optimizer.population_size):
             # 只把 active 子空间交给 CMA-ES（冻结维不进 tell）
@@ -311,6 +334,7 @@ class CMAESOptimizer:
         return sim_params
 
     def get_best_sim_params(self):
+        """Return the current CMA mean (legacy API), not the best sampled point."""
         best_params = self._sub_to_full(self.optimizer._mean)
         return self._params_to_sim_params(best_params)
 
@@ -331,6 +355,7 @@ class CMAESOptimizer:
         self.writer.add_scalar("0_Delay/best", self.sim_params[min_score_index, self.delay_idx].item(), self.iteration_counter)
 
         self.writer.add_scalar("0_Episode/score", min_score.item(), self.iteration_counter)
+        self.writer.add_scalar("0_Episode/best_so_far", self.best_score, self.iteration_counter)
         self.writer.add_scalar("0_Episode/max_score", max_score.item(), self.iteration_counter)
         self.writer.add_scalar("0_Episode/diff_score", (max_score - min_score) / min_score, self.iteration_counter)
 
@@ -355,10 +380,23 @@ class CMAESOptimizer:
                 self.writer.add_scalar("5_BandLoss/mean_" + tag, band_mean[:, s].mean().item(), self.iteration_counter)
                 self.writer.add_scalar("5_BandLoss/share_" + tag, band_share[:, s].mean().item(), self.iteration_counter)
 
+    def _save_improvement(self, score, index):
+        generation = self.iteration_counter + 1
+        folder = self.writer.log_dir
+        # One atomic file is authoritative if interrupted during the two legacy exports.
+        record = dict(generation=generation, population_index=index, score=score,
+                      params=self._last_best_params, trajectory=self._last_best_trajectory)
+        _atomic_save(record, os.path.join(folder, "best_checkpoint.pt"))
+        _atomic_save(record["params"], os.path.join(folder, "best_params.pt"))
+        _atomic_save(record["trajectory"], os.path.join(folder, "best_trajectory.pt"))
+        self.best_score = score
+        self.best_generation = generation
+
     def save_checkpoint(self, mean, iteration, finished=False):
-        best_traj = self._last_best_trajectory
-        torch.save(self._last_best_params, os.path.join(self.writer.log_dir, "best_params.pt"))
-        torch.save(best_traj, os.path.join(self.writer.log_dir, "best_trajectory.pt"))
+        if finished:
+            _atomic_save(self._last_best_params, os.path.join(self.writer.log_dir, "last_best_params.pt"))
+            _atomic_save(self._last_best_trajectory, os.path.join(self.writer.log_dir, "last_best_trajectory.pt"))
+            print(f"[best] generation={self.best_generation} score={self.best_score:.12g}")
         torch.save(mean, os.path.join(self.writer.log_dir, "mean_" + f"{iteration:03}" + ".pt"))
         if finished and self.save_optimization_process:
             torch.save({"params_buffer": self.sim_params_buffer,
